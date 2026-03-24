@@ -50,6 +50,7 @@ function Set-ManagedBlock {
         [string]$ManagedBlock,
         [Parameter(Mandatory)]
         [string]$ManagedRegex,
+        [string]$LegacyRegex,
         [Parameter(Mandatory)]
         [string]$LegacyBlock,
         [Parameter(Mandatory)]
@@ -65,6 +66,15 @@ function Set-ManagedBlock {
         return [regex]::Replace(
             $normalizedContent,
             $ManagedRegex,
+            [System.Text.RegularExpressions.MatchEvaluator]{ param($match) $normalizedManagedBlock },
+            [System.Text.RegularExpressions.RegexOptions]::Singleline
+        )
+    }
+
+    if ($LegacyRegex -and [regex]::IsMatch($normalizedContent, $LegacyRegex, [System.Text.RegularExpressions.RegexOptions]::Singleline)) {
+        return [regex]::Replace(
+            $normalizedContent,
+            $LegacyRegex,
             [System.Text.RegularExpressions.MatchEvaluator]{ param($match) $normalizedManagedBlock },
             [System.Text.RegularExpressions.RegexOptions]::Singleline
         )
@@ -174,6 +184,9 @@ if ((Test-Path $zellijLauncher) -and (Test-ShouldAutoEnterZellij)) {
 
 $headManagedRegex = [regex]::Escape('# >>> zellij-windows-shared-session head >>>') + '.*?' + [regex]::Escape('# <<< zellij-windows-shared-session head <<<')
 $tailManagedRegex = [regex]::Escape('# >>> zellij-windows-shared-session tail >>>') + '.*?' + [regex]::Escape('# <<< zellij-windows-shared-session tail <<<')
+$tailLegacyRegex = @'
+(?ms)function Test-ShouldAutoEnterZellij \{.*?\n\}\s*\$zellijLauncher = Join-Path \$HOME 'Documents\\PowerShell\\Enter-ZellijSession\.ps1'.*?if \(\(Test-Path \$zellijLauncher\) -and \(Test-ShouldAutoEnterZellij\)\) \{.*?\n\}(?=\s*(?:#|$))
+'@
 
 foreach ($file in $deployFiles) {
     $source = Join-Path $repoRoot $file
@@ -213,6 +226,7 @@ $profileContent = Set-ManagedBlock `
     -Content $profileContent `
     -ManagedBlock $tailManagedBlock `
     -ManagedRegex $tailManagedRegex `
+    -LegacyRegex $tailLegacyRegex `
     -LegacyBlock $tailLegacyBlock `
     -Mode Append
 
@@ -234,14 +248,13 @@ if (-not $SkipRegisterBrokerTask) {
 }
 
 $wtLauncherPath = Join-Path $powerShellDir 'Enter-ZellijSession.ps1'
-$wtSnippet = @"
-{
-    "guid": "{325b1675-5149-49b7-a31a-d8d5718bff43}",
-    "name": "PowerShell (zellij)",
-    "commandline": "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoLogo -NoExit -File \"$wtLauncherPath\"",
-    "startingDirectory": "%USERPROFILE%"
-}
-"@
+$wtCommandLine = ('"{0}" -NoLogo -NoExit -File "{1}"' -f 'C:\Program Files\PowerShell\7\pwsh.exe', $wtLauncherPath)
+$wtSnippet = ([ordered]@{
+    guid = '{325b1675-5149-49b7-a31a-d8d5718bff43}'
+    name = 'PowerShell (zellij)'
+    commandline = $wtCommandLine
+    startingDirectory = '%USERPROFILE%'
+} | ConvertTo-Json -Depth 3)
 
 Write-Host ''
 Write-Host 'Install completed.' -ForegroundColor Green
