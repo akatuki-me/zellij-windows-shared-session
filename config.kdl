@@ -1,0 +1,21 @@
+// Zellij config for shared PowerShell sessions (PoC)
+// All keys verified against v0.44.0 --dump-config output.
+
+default_shell "C:\\Program Files\\PowerShell\\7\\pwsh.exe"
+default_mode "locked"
+simplified_ui true
+
+// locked モードのキーバインド（デフォルトを維持しつつスクロールショートカット追加）
+keybinds {
+    locked {
+        bind "Ctrl g" { SwitchToMode "Normal"; }
+        bind "Ctrl s" { SwitchToMode "Scroll"; }
+    }
+}
+mouse_mode true
+on_force_close "detach"
+// mirror_session false: 各クライアントが自分のサイズでレイアウトを持つ。
+// PC とスマホの画面幅が異なっても、互いに干渉しない。
+// セッション状態（プロセス・履歴）は共有される。
+mirror_session false
+pane_frames false
