@@ -22,10 +22,66 @@ PC (Windows Terminal) と iPhone (Termius/SSH) から同じ PowerShell セッシ
 | ファイル | 役割 |
 |----------|------|
 | `Install-ZellijSharedSession.ps1` | 初回導入と更新用です。必要なスクリプト配置、`config.kdl` 配置、`Profile.ps1` 更新、broker タスク登録をまとめて行います。 |
-| `Enter-ZellijSession.ps1` | PC と SSH の両方から使う共通ランチャーです。`existing` / `new` / `delete` / `bypass` の入口になります。 |
+| `Enter-ZellijSession.ps1` | PC と SSH の両方から使う共通ランチャーです。managed state を正本に持ち、`existing` / `new` / `delete` / `repair` / `bypass` の入口になります。 |
 | `Start-ZellijBroker.ps1` | デスクトップ側で常駐する broker 本体です。SSH からの `new` 要求を受けて、PC 側から attach 可能な形でセッションを作ります。 |
 | `Register-ZellijBrokerTask.ps1` | broker を Windows ログオン時に自動起動するスケジュールタスクを登録または解除します。 |
 | `config.kdl` | Zellij の動作設定です。locked モード、mouse mode、detach 動作などを定義します。 |
+
+## Launcher state model
+
+`Enter-ZellijSession.ps1` は runtime (`list-sessions` / metadata / `zellij.exe`) そのものではなく、launcher-owned state を正本として扱います。
+
+- state file: `%USERPROFILE%\.local\share\zellij\launcher_state.json`
+- lock file: `%USERPROFILE%\.local\share\zellij\launcher_state.lock`
+- managed session:
+  - launcher の `new`
+  - `existing` からの import
+  - 初回 bootstrap で migrated 登録
+- foreign session:
+  - raw `zellij attach` / `attach --create-background`
+  - 別端末や別経路で作られ、launcher state に未登録の session
+- anomaly:
+  - launcher state にはあるが runtime に見えない session
+  - runtime が timeout/error で present/missing を判定できない状態
+
+`repair` は runtime を診断・掃除するための入口です。`repair` は state を書き換えません。state の変更は `new` / import / delete / unmanage / bootstrap の明示操作だけで行われます。
+
+## 日常運用
+
+- `[Enter] open default session`
+  - default session を開きます。存在しなければ managed session として作成します。
+- `[n] create new session`
+  - `attach --create-background` または broker create で session を作成し、verify 後に managed state へ登録して attach します。
+  - verify が timeout/error の場合は state 登録を見送り、warning を出したうえで attach を試みます。
+- `[e] choose existing session`
+  - `[managed]`, `[foreign]`, `[anomaly]`, `[managed / status unknown]` を表示します。
+  - foreign は選択時に import 確認を出し、yes で managed state に取り込んでから attach します。
+  - anomaly の managed-missing は `recreate / unmanage / cancel` を選べます。
+- `[d] delete sessions`
+  - launcher state に登録された managed session だけを削除対象にします。
+  - managed-missing は runtime を触らず、state からのみ削除できます。
+- `[r] repair`
+  - stale metadata を自動削除し、`ZOMBIE / ORPHAN / UNKNOWN` を yes 確認後だけ kill します。
+  - `UNINSPECTED` は表示のみで kill 対象外です。
+- `[b] bypass`
+  - plain PowerShell に入ります。
+
+## 初回 bootstrap
+
+state file がまだ存在せず、runtime に既存 session がある初回起動では、launcher が bootstrap を 1 回だけ提案します。
+
+- 既存 runtime session を一覧表示します
+- 管理下へ取り込みたい session だけ選択できます
+- 選んだものは `origin=migrated`, `created_via=bootstrap` で state に記録されます
+- skip しても通常起動は続き、後から `existing` で import できます
+
+複数端末が同時に初回起動した場合、state lock を取得できなかった側は bootstrap をスキップし、そのまま通常起動へ進みます。
+
+## 管理外操作
+
+raw `zellij attach`, `zellij attach --create-background`, `zellij delete-session` などを直接使うこと自体は可能です。ただし launcher state は自動追従しないため、その session は foreign または anomaly として見える場合があります。
+
+常用する shared session は launcher 経由で作成・削除する前提です。管理外で作った session を使い続ける場合は、`existing` から import して managed state へ取り込んでください。
 
 ## 導入手順
 
@@ -119,7 +175,9 @@ Windows の named pipe ACL は、ログオンセッションの種類（対話 /
 - 同時接続時、画面サイズは小さい方に合わせられます（PTY サイズ制約）
 - config.kdl の変更は既存セッションに反映されません（セッション削除→再作成が必要）
 - Termius はネイティブスワイプスクロール非対応（スペースキー長押し+ドラッグ、または `Ctrl+S` でスクロールモード）
-- launcher の `delete` / `Delete ALL` は破壊的操作です。`yes` 確認がありますが、通常運用では `existing` / `new` / `bypass` を使ってください。
+- launcher の `delete` は managed session だけを対象にする破壊的操作です。`yes` 確認があります。
+- runtime が timeout/error のときは `existing` が degraded mode になり、foreign session は一覧表示されません。
+- `repair` は runtime 修復専用です。launcher state を直接直す手段ではありません。
 
 ## ライセンス
 
