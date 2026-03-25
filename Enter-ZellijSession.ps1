@@ -634,29 +634,134 @@ function Request-BrokerCreateSession {
     }
 }
 
-function Enter-ZellijSession {
-    # 成功時 $true、失敗時 $false を返す。呼び出し元はこの値で launcherDone を制御する。
+# 対話 attach を担当する。
+# attach 自体は foreground 動作なのでタイムアウトで包まず、成功可否だけを呼び出し元へ返す。
+function Attach-ZellijSession {
     param(
         [Parameter(Mandatory)]
         [string]$Name
     )
 
-    # SSH 経由で既存セッションがない場合、ブローカー経由でデスクトップ権限で作成する
-    $sessionExists = Test-ZellijSessionExists -Name $Name
-    if (-not $sessionExists -and $env:SSH_CONNECTION) {
-        $created = Request-BrokerCreateSession -Name $Name
-        if (-not $created) {
-            Write-Host 'Cannot create shared session from SSH without broker.' -ForegroundColor Red
-            return $false
-        }
-    }
-
-    # --create: 存在すれば attach、なければ作成して attach
-    & $script:ZellijPath attach --create $Name
+    & $script:ZellijPath attach $Name
     if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
         return $false
     }
     return $true
+}
+
+# runtime へ新規セッションを作成する。
+# local は create-background、SSH は broker を使い、作成経路を foreground attach から切り離す。
+function Start-ZellijRuntimeCreate {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    if ($env:SSH_CONNECTION) {
+        $created = Request-BrokerCreateSession -Name $Name
+        return [PSCustomObject]@{
+            Succeeded = [bool]$created
+            Reason    = if ($created) { 'created-via-broker' } else { 'broker-failed' }
+        }
+    }
+
+    $invokeResult = Invoke-ZellijWithTimeout -Arguments @('attach','--create-background',$Name) -TimeoutMs 10000
+    if ($null -eq $invokeResult) {
+        Write-Host ('[launcher] Create timed out for "{0}".' -f $Name) -ForegroundColor Red
+        return [PSCustomObject]@{
+            Succeeded = $false
+            Reason    = 'create-timeout'
+        }
+    }
+    if ($invokeResult.ExitCode -ne 0) {
+        $details = (($invokeResult.Output, $invokeResult.ErrorOutput) -join ' ').Trim()
+        if ($details) {
+            Write-Host ('[launcher] Create failed for "{0}": {1}' -f $Name, $details) -ForegroundColor Red
+        }
+        else {
+            Write-Host ('[launcher] Create failed for "{0}" with exit code {1}.' -f $Name, $invokeResult.ExitCode) -ForegroundColor Red
+        }
+        return [PSCustomObject]@{
+            Succeeded = $false
+            Reason    = 'create-error'
+        }
+    }
+
+    return [PSCustomObject]@{
+        Succeeded = $true
+        Reason    = 'created-local'
+    }
+}
+
+# create 後に verify -> state write -> attach をまとめて行う。
+# verify が degraded でも利用開始は止めず、正本更新だけを保留して foreign/import 導線で回収する。
+function Start-ManagedCreateAndAttach {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    $createResult = Start-ZellijRuntimeCreate -Name $Name
+    if (-not $createResult.Succeeded) {
+        return $false
+    }
+
+    $createdVia = if ($env:SSH_CONNECTION) { 'ssh-broker' } else { 'local' }
+    $verifyResult = Get-RuntimeSessionNames
+
+    if ($verifyResult.Status -eq 'success' -and $verifyResult.Sessions -contains $Name) {
+        $stateResult = Add-ManagedSessionRecord -Name $Name -Origin 'created' -CreatedVia $createdVia
+        if (-not $stateResult.Succeeded) {
+            Write-Host ('[launcher] Warning: session "{0}" was created, but state recording failed. It will appear as foreign next time.' -f $Name) -ForegroundColor Yellow
+        }
+        return (Attach-ZellijSession -Name $Name)
+    }
+
+    if ($verifyResult.Status -in @('timeout','error')) {
+        Write-Host ('[launcher] Warning: runtime verification for "{0}" is unavailable. Attaching without state registration.' -f $Name) -ForegroundColor Yellow
+        return (Attach-ZellijSession -Name $Name)
+    }
+
+    Write-Host ('[launcher] Create anomaly: "{0}" was requested, but runtime did not report that session.' -f $Name) -ForegroundColor Red
+    return $false
+}
+
+# デフォルトセッションを開く。
+# runtime が正常なら存在確認後に attach/create を選び、degraded 時は managed 優先で直接 attach を試す。
+function Open-DefaultSession {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    $runtimeResult = Get-RuntimeSessionNames
+    $stateInfo = Read-LauncherState
+    $managedRecord = $null
+    if ($stateInfo.Status -eq 'ok') {
+        $managedRecord = Get-ManagedSessionRecord -State $stateInfo.State -Name $Name
+    }
+    elseif ($stateInfo.Status -eq 'malformed') {
+        Write-Host ('[launcher] State file is malformed: {0}' -f $stateInfo.Message) -ForegroundColor Red
+    }
+
+    if ($runtimeResult.Status -in @('success','empty')) {
+        if ($runtimeResult.Sessions -contains $Name) {
+            return (Attach-ZellijSession -Name $Name)
+        }
+        return (Start-ManagedCreateAndAttach -Name $Name)
+    }
+
+    if ($managedRecord) {
+        Write-Host ('[launcher] Warning: runtime status is unknown. Trying to attach managed default session "{0}" directly.' -f $Name) -ForegroundColor Yellow
+        return (Attach-ZellijSession -Name $Name)
+    }
+
+    Write-Host ('[launcher] Warning: runtime status is unknown. Trying to attach default session "{0}" directly.' -f $Name) -ForegroundColor Yellow
+    if (Attach-ZellijSession -Name $Name) {
+        return $true
+    }
+    Write-Host '[launcher] Default session could not be attached while runtime status is unknown.' -ForegroundColor Red
+    return $false
 }
 
 function Select-ExistingSession {
@@ -757,9 +862,22 @@ function New-SessionName {
             continue
         }
 
-        if (Test-ZellijSessionExists -Name $name) {
+        $runtimeResult = Get-RuntimeSessionNames
+        if ($runtimeResult.Status -in @('success','empty') -and $runtimeResult.Sessions -contains $name) {
             Write-Host ('Session "{0}" already exists. Choose Existing instead.' -f $name) -ForegroundColor Yellow
             continue
+        }
+
+        $stateInfo = Read-LauncherState
+        if ($stateInfo.Status -eq 'ok' -and (Get-ManagedSessionRecord -State $stateInfo.State -Name $name)) {
+            Write-Host ('Session "{0}" is already managed by the launcher.' -f $name) -ForegroundColor Yellow
+            continue
+        }
+        if ($stateInfo.Status -eq 'malformed') {
+            Write-Host ('[launcher] State file is malformed: {0}' -f $stateInfo.Message) -ForegroundColor Red
+        }
+        if ($runtimeResult.Status -in @('timeout','error')) {
+            Write-Host ('[launcher] Warning: runtime session list is unavailable. Duplicate runtime names cannot be verified for "{0}".' -f $name) -ForegroundColor Yellow
         }
 
         return $name
@@ -969,19 +1087,19 @@ while (-not $script:launcherDone) {
 
     $choice = Read-Host 'Selection'
     if ([string]::IsNullOrWhiteSpace($choice)) {
-        $ok = Enter-ZellijSession -Name $defaultSession
+        $ok = Open-DefaultSession -Name $defaultSession
         if ($ok -ne $false) { $script:launcherDone = $true }
     }
     elseif ($choice.Trim().ToLowerInvariant() -eq 'e') {
         $existing = Select-ExistingSession
         if ($existing) {
-            $ok = Enter-ZellijSession -Name $existing
+            $ok = Attach-ZellijSession -Name $existing
             if ($ok -ne $false) { $script:launcherDone = $true }
         }
     }
     elseif ($choice.Trim().ToLowerInvariant() -eq 'n') {
         $name = New-SessionName
-        $ok = Enter-ZellijSession -Name $name
+        $ok = Start-ManagedCreateAndAttach -Name $name
         if ($ok -ne $false) { $script:launcherDone = $true }
     }
     elseif ($choice.Trim().ToLowerInvariant() -eq 'd') {
