@@ -68,6 +68,32 @@ function Test-ZellijSessionExists {
     return ($sessions -contains $Name)
 }
 
+function Test-BrokerAlive {
+    # ブローカー生存判定: PID 存在 + ProcessName pwsh + heartbeat 30 秒以内
+    # heartbeat の IO 競合や解析失敗は stale 扱いにする
+    param()
+
+    $brokerDir = Join-Path $HOME '.local\share\zellij\broker'
+    $pidFile = Join-Path $brokerDir 'broker.pid'
+    $heartbeatFile = Join-Path $brokerDir 'broker.heartbeat'
+
+    if (-not (Test-Path $pidFile)) { return $false }
+    $brokerPid = Get-Content $pidFile -ErrorAction SilentlyContinue
+    if (-not $brokerPid) { return $false }
+    $proc = Get-Process -Id $brokerPid -ErrorAction SilentlyContinue
+    if (-not $proc -or $proc.ProcessName -ne 'pwsh') { return $false }
+    if (-not (Test-Path $heartbeatFile)) { return $false }
+    try {
+        $raw = [IO.File]::ReadAllText($heartbeatFile)
+        $lastBeat = [datetime]::MinValue
+        if (-not [datetime]::TryParse($raw, [ref]$lastBeat)) { return $false }
+        return (([datetime]::UtcNow - $lastBeat).TotalSeconds -le 30)
+    }
+    catch {
+        return $false
+    }
+}
+
 function Request-BrokerCreateSession {
     # SSH 経由で新規セッションを作る場合、ブローカー経由でデスクトップ権限で作成する。
     # デスクトップ権限で作成された named pipe はどちらのログオンセッションからも attach 可能。
@@ -79,21 +105,27 @@ function Request-BrokerCreateSession {
     $brokerDir = Join-Path $HOME '.local\share\zellij\broker'
     $requestFile = Join-Path $brokerDir 'create-request.txt'
     $responseFile = Join-Path $brokerDir 'create-response.txt'
-    $pidFile = Join-Path $brokerDir 'broker.pid'
 
     # ブローカー生存チェック
-    $brokerAlive = $false
-    if (Test-Path $pidFile) {
-        $brokerPid = Get-Content $pidFile -ErrorAction SilentlyContinue
-        if ($brokerPid -and (Get-Process -Id $brokerPid -ErrorAction SilentlyContinue)) {
-            $brokerAlive = $true
-        }
-    }
+    $brokerAlive = Test-BrokerAlive
 
+    # 不在ならタスクスケジューラ経由で起動を試みる
     if (-not $brokerAlive) {
-        Write-Host 'Session broker is not running. Cannot create sessions from SSH.' -ForegroundColor Red
-        Write-Host 'Start the broker on PC: pwsh -File Documents\PowerShell\Start-ZellijBroker.ps1' -ForegroundColor Yellow
-        return $false
+        Write-Host 'Broker not running. Attempting to start...' -ForegroundColor Yellow
+        Start-ScheduledTask -TaskName 'ZellijSessionBroker' -ErrorAction SilentlyContinue
+        $deadline = [datetime]::UtcNow.AddSeconds(10)
+        while ([datetime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+            if (Test-BrokerAlive) {
+                $brokerAlive = $true
+                break
+            }
+        }
+        if (-not $brokerAlive) {
+            Write-Host 'Broker could not be started. Create session from PC instead.' -ForegroundColor Red
+            return $false
+        }
+        Write-Host 'Broker started.' -ForegroundColor Green
     }
 
     # 古いレスポンスを削除
@@ -117,7 +149,8 @@ function Request-BrokerCreateSession {
     $response = (Get-Content $responseFile -First 1).Trim()
     Remove-Item $responseFile -Force
 
-    if ($response -like 'OK:*') {
+    # セッション名の完全一致で検証（古い別セッションのレスポンス混入を防ぐ）
+    if ($response -eq "OK:$Name") {
         return $true
     }
     else {
@@ -127,6 +160,7 @@ function Request-BrokerCreateSession {
 }
 
 function Enter-ZellijSession {
+    # 成功時 $true、失敗時 $false を返す。呼び出し元はこの値で launcherDone を制御する。
     param(
         [Parameter(Mandatory)]
         [string]$Name
@@ -137,13 +171,17 @@ function Enter-ZellijSession {
     if (-not $sessionExists -and $env:SSH_CONNECTION) {
         $created = Request-BrokerCreateSession -Name $Name
         if (-not $created) {
-            Write-Host 'Falling back to direct creation (attach from PC may not work).' -ForegroundColor Yellow
+            Write-Host 'Cannot create shared session from SSH without broker.' -ForegroundColor Red
+            return $false
         }
-        # ブローカー作成後またはフォールバック、どちらでも attach を試みる
     }
 
     # --create: 存在すれば attach、なければ作成して attach
     & $script:ZellijPath attach --create $Name
+    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+        return $false
+    }
+    return $true
 }
 
 function Select-ExistingSession {
@@ -274,20 +312,20 @@ while (-not $script:launcherDone) {
 
     $choice = Read-Host 'Selection'
     if ([string]::IsNullOrWhiteSpace($choice)) {
-        Enter-ZellijSession -Name $defaultSession
-        $script:launcherDone = $true
+        $ok = Enter-ZellijSession -Name $defaultSession
+        if ($ok -ne $false) { $script:launcherDone = $true }
     }
     elseif ($choice.Trim().ToLowerInvariant() -eq 'e') {
         $existing = Select-ExistingSession
         if ($existing) {
-            Enter-ZellijSession -Name $existing
-            $script:launcherDone = $true
+            $ok = Enter-ZellijSession -Name $existing
+            if ($ok -ne $false) { $script:launcherDone = $true }
         }
     }
     elseif ($choice.Trim().ToLowerInvariant() -eq 'n') {
         $name = New-SessionName
-        Enter-ZellijSession -Name $name
-        $script:launcherDone = $true
+        $ok = Enter-ZellijSession -Name $name
+        if ($ok -ne $false) { $script:launcherDone = $true }
     }
     elseif ($choice.Trim().ToLowerInvariant() -eq 'd') {
         Remove-ZellijSessions
