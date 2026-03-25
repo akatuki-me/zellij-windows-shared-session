@@ -46,13 +46,27 @@ PC (Windows Terminal) と iPhone (Termius/SSH) から同じ PowerShell セッシ
 
 `repair` は runtime を診断・掃除するための入口です。`repair` は state を書き換えません。state の変更は `new` / import / delete / unmanage / bootstrap の明示操作だけで行われます。
 
+## Emergency reset
+
+create 成功見えなのに runtime に対象 session が現れない場合や、repair で分類不能な runtime 残骸だけが残った場合は、launcher が emergency reset を提案します。
+
+- 全 `zellij.exe` を停止します
+- `contract_version_1` 配下の metadata を掃除します
+- `launcher_state.json` は保持します
+- managed session は reset 後の 1 回だけの retry で runtime 側を再構築します
+- foreign session は runtime と一緒に失われます
+
+`contract_version_1` は補助観測であり、正本ではありません。metadata の有無だけで emergency reset を発火させることはありません。
+
 ## 日常運用
 
 - `[Enter] open default session`
   - default session を開きます。存在しなければ managed session として作成します。
 - `[n] create new session`
   - `attach --create-background` または broker create で session を作成し、verify 後に managed state へ登録して attach します。
-  - verify が timeout/error の場合は state 登録を見送り、warning を出したうえで attach を試みます。
+  - verify は即時 1 回 + 短い再試行で確認します。健全系の追加遅延は 0ms、最悪でも約 1.5 秒です。
+  - create 成功後に verify が `mismatch` または `runtime-timeout` になった場合は、確認付きの emergency reset を提案します。
+  - verify が `runtime-error` の場合は zellij バイナリや呼び出し自体の異常の可能性があるため、warning を出してメニューへ戻ります。
 - `[e] choose existing session`
   - `[managed]`, `[foreign]`, `[anomaly]`, `[managed / status unknown]` を表示します。
   - foreign は選択時に import 確認を出し、yes で managed state に取り込んでから attach します。
@@ -63,6 +77,7 @@ PC (Windows Terminal) と iPhone (Termius/SSH) から同じ PowerShell セッシ
 - `[r] repair`
   - stale metadata を自動削除し、`ZOMBIE / ORPHAN / UNKNOWN` を yes 確認後だけ kill します。
   - `UNINSPECTED` は表示のみで kill 対象外です。
+  - 通常分類で kill 候補が作れなくても `zellij.exe` が残っている場合は、確認付き emergency reset を fallback として提示します。
 - `[b] bypass`
   - plain PowerShell に入ります。
 

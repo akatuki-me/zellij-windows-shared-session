@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 
 Set-StrictMode -Version Latest
@@ -379,11 +379,12 @@ function Add-ManagedSessionRecord {
         }
 
         $state = $stateInfo.State
+        $existingRecord = Get-ManagedSessionRecord -State $state -Name $Name
         $remaining = @($state.sessions | Where-Object { $_.name -ne $Name })
         $remaining += [PSCustomObject]@{
             name        = $Name
-            origin      = $Origin
-            created_via = $CreatedVia
+            origin      = if ($existingRecord) { [string]$existingRecord.origin } else { $Origin }
+            created_via = if ($existingRecord) { [string]$existingRecord.created_via } else { $CreatedVia }
             managed_at  = [datetime]::UtcNow.ToString('o')
         }
         $state.sessions = $remaining
@@ -681,6 +682,113 @@ function Attach-ZellijSession {
     return $true
 }
 
+# create/recreate 後に対象セッションが runtime へ現れるかを短時間だけ待つ。
+# 健全系の遅延を増やしすぎないよう、即時 1 回 + 500ms 間隔の追加確認 3 回だけを行う。
+function Wait-ForRuntimeSessionVisibility {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name,
+        [int]$RetryDelayMs = 500,
+        [int]$AdditionalAttempts = 3
+    )
+
+    $lastRuntimeResult = $null
+    $totalAttempts = $AdditionalAttempts + 1
+    for ($attempt = 1; $attempt -le $totalAttempts; $attempt++) {
+        $lastRuntimeResult = Get-RuntimeSessionNames
+        if ($lastRuntimeResult.Status -eq 'success' -and $lastRuntimeResult.Sessions -contains $Name) {
+            return [PSCustomObject]@{
+                Status      = 'visible'
+                SeenSession = $true
+                Attempts    = $attempt
+                Runtime     = $lastRuntimeResult
+            }
+        }
+        if ($lastRuntimeResult.Status -eq 'timeout') {
+            return [PSCustomObject]@{
+                Status      = 'runtime-timeout'
+                SeenSession = $false
+                Attempts    = $attempt
+                Runtime     = $lastRuntimeResult
+            }
+        }
+        if ($lastRuntimeResult.Status -eq 'error') {
+            return [PSCustomObject]@{
+                Status      = 'runtime-error'
+                SeenSession = $false
+                Attempts    = $attempt
+                Runtime     = $lastRuntimeResult
+            }
+        }
+        if ($attempt -lt $totalAttempts) {
+            Start-Sleep -Milliseconds $RetryDelayMs
+        }
+    }
+
+    return [PSCustomObject]@{
+        Status      = 'mismatch'
+        SeenSession = $false
+        Attempts    = $totalAttempts
+        Runtime     = $lastRuntimeResult
+    }
+}
+
+# 現在の zellij runtime を 0 に戻す緊急復旧を行う。
+# launcher state は保持し、managed セッションは caller 側の 1 回だけの再試行で戻す前提にする。
+function Invoke-ZellijEmergencyReset {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Reason,
+        [AllowEmptyString()]
+        [string]$Name = ''
+    )
+
+    $zellijProcesses = @(Get-Process -Name zellij -ErrorAction SilentlyContinue)
+    if ($zellijProcesses.Count -eq 0) {
+        Write-Host '[launcher] zellij runtime が見つからないため、緊急復旧は不要です。' -ForegroundColor Yellow
+        return $false
+    }
+
+    Write-Host ''
+    Write-Host '[launcher] 緊急復旧が必要です。' -ForegroundColor Yellow
+    Write-Host ('  理由: {0}' -f $Reason) -ForegroundColor Yellow
+    if (-not [string]::IsNullOrWhiteSpace($Name)) {
+        Write-Host ('  対象セッション: {0}' -f $Name) -ForegroundColor Yellow
+    }
+    Write-Host '  現在の runtime セッションはすべて失われます。' -ForegroundColor Yellow
+    Write-Host '  launcher state は保持され、managed セッションは再試行で再構築します。' -ForegroundColor Yellow
+
+    $confirm = Read-Host 'zellij runtime を全停止して復旧しますか？ (はい / yes で確定)'
+    if (-not (Test-ConfirmationInput -InputText $confirm)) {
+        Write-Host '[launcher] 緊急復旧をキャンセルしました。' -ForegroundColor Yellow
+        return $false
+    }
+
+    $stopFailed = $false
+    foreach ($proc in $zellijProcesses) {
+        try {
+            Stop-Process -Id $proc.Id -Force -ErrorAction Stop
+        }
+        catch {
+            $stopFailed = $true
+            Write-Host ('[launcher] PID {0} の停止に失敗しました: {1}' -f $proc.Id, $_.Exception.Message) -ForegroundColor Red
+        }
+    }
+    if ($stopFailed) {
+        Write-Host '[launcher] zellij runtime の停止に失敗したため、自動再試行は行いません。' -ForegroundColor Red
+        return $false
+    }
+
+    $contractDir = Join-Path $env:ZELLIJ_SOCKET_DIR 'contract_version_1'
+    if (Test-Path $contractDir) {
+        Get-ChildItem -Path $contractDir -File -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    }
+
+    Write-Host '[launcher] zellij runtime を停止しました。処理を 1 回だけ再試行します。' -ForegroundColor Green
+    return $true
+}
+
 # runtime へ新規セッションを作成する。
 # local は create-background、SSH は broker を使い、作成経路を foreground attach から切り離す。
 function Start-ZellijRuntimeCreate {
@@ -730,7 +838,8 @@ function Start-ZellijRuntimeCreate {
 function Start-ManagedCreateAndAttach {
     param(
         [Parameter(Mandatory)]
-        [string]$Name
+        [string]$Name,
+        [switch]$RecoveryAttempted
     )
 
     $createResult = Start-ZellijRuntimeCreate -Name $Name
@@ -739,9 +848,9 @@ function Start-ManagedCreateAndAttach {
     }
 
     $createdVia = if ($env:SSH_CONNECTION) { 'ssh-broker' } else { 'local' }
-    $verifyResult = Get-RuntimeSessionNames
+    $visibilityResult = Wait-ForRuntimeSessionVisibility -Name $Name
 
-    if ($verifyResult.Status -eq 'success' -and $verifyResult.Sessions -contains $Name) {
+    if ($visibilityResult.Status -eq 'visible') {
         $stateResult = Add-ManagedSessionRecord -Name $Name -Origin 'created' -CreatedVia $createdVia
         if (-not $stateResult.Succeeded) {
             Write-Host ('[launcher] 警告: セッション "{0}" は作成されましたが、state への記録に失敗しました。次回は foreign として表示されます。' -f $Name) -ForegroundColor Yellow
@@ -749,9 +858,34 @@ function Start-ManagedCreateAndAttach {
         return (Attach-ZellijSession -Name $Name)
     }
 
-    if ($verifyResult.Status -in @('timeout','error')) {
-        Write-Host ('[launcher] 警告: "{0}" の runtime 検証ができません。state 登録なしで attach を試みます。' -f $Name) -ForegroundColor Yellow
-        return (Attach-ZellijSession -Name $Name)
+    if ($visibilityResult.Status -in @('mismatch','runtime-timeout')) {
+        if ($RecoveryAttempted) {
+            Write-Host ('[launcher] 作成異常: "{0}" は緊急復旧後も runtime に現れませんでした。' -f $Name) -ForegroundColor Red
+            return $false
+        }
+
+        $reason = if ($visibilityResult.Status -eq 'runtime-timeout') {
+            ('"{0}" の作成後に runtime verify がタイムアウトしました。' -f $Name)
+        }
+        else {
+            ('"{0}" は作成成功に見えましたが、runtime に現れません。' -f $Name)
+        }
+
+        if (-not (Invoke-ZellijEmergencyReset -Reason $reason -Name $Name)) {
+            return $false
+        }
+        return (Start-ManagedCreateAndAttach -Name $Name -RecoveryAttempted)
+    }
+
+    if ($visibilityResult.Status -eq 'runtime-error') {
+        $details = (($visibilityResult.Runtime.Output, $visibilityResult.Runtime.ErrorOutput) -join ' ').Trim()
+        if ($details) {
+            Write-Host ('[launcher] 警告: "{0}" の runtime verify がエラーを返しました: {1}' -f $Name, $details) -ForegroundColor Yellow
+        }
+        else {
+            Write-Host ('[launcher] 警告: "{0}" の runtime verify がエラーを返しました。' -f $Name) -ForegroundColor Yellow
+        }
+        return $false
     }
 
     Write-Host ('[launcher] 作成異常: "{0}" を作成したはずですが、runtime から見つかりませんでした。' -f $Name) -ForegroundColor Red
@@ -879,7 +1013,8 @@ function Invoke-ZellijControlCommand {
 function Restore-ManagedSessionAndAttach {
     param(
         [Parameter(Mandatory)]
-        [string]$Name
+        [string]$Name,
+        [switch]$RecoveryAttempted
     )
 
     $createResult = Start-ZellijRuntimeCreate -Name $Name
@@ -887,13 +1022,37 @@ function Restore-ManagedSessionAndAttach {
         return $false
     }
 
-    $verifyResult = Get-RuntimeSessionNames
-    if ($verifyResult.Status -eq 'success' -and $verifyResult.Sessions -contains $Name) {
+    $visibilityResult = Wait-ForRuntimeSessionVisibility -Name $Name
+    if ($visibilityResult.Status -eq 'visible') {
         return (Attach-ZellijSession -Name $Name)
     }
-    if ($verifyResult.Status -in @('timeout','error')) {
-        Write-Host ('[launcher] 警告: 再作成した "{0}" の runtime 検証ができません。直接 attach を試みます。' -f $Name) -ForegroundColor Yellow
-        return (Attach-ZellijSession -Name $Name)
+    if ($visibilityResult.Status -in @('mismatch','runtime-timeout')) {
+        if ($RecoveryAttempted) {
+            Write-Host ('[launcher] 再作成異常: "{0}" は緊急復旧後も runtime に現れませんでした。' -f $Name) -ForegroundColor Red
+            return $false
+        }
+
+        $reason = if ($visibilityResult.Status -eq 'runtime-timeout') {
+            ('"{0}" の再作成後に runtime verify がタイムアウトしました。' -f $Name)
+        }
+        else {
+            ('"{0}" は再作成成功に見えましたが、runtime に現れません。' -f $Name)
+        }
+
+        if (-not (Invoke-ZellijEmergencyReset -Reason $reason -Name $Name)) {
+            return $false
+        }
+        return (Restore-ManagedSessionAndAttach -Name $Name -RecoveryAttempted)
+    }
+    if ($visibilityResult.Status -eq 'runtime-error') {
+        $details = (($visibilityResult.Runtime.Output, $visibilityResult.Runtime.ErrorOutput) -join ' ').Trim()
+        if ($details) {
+            Write-Host ('[launcher] 警告: "{0}" の runtime verify がエラーを返しました: {1}' -f $Name, $details) -ForegroundColor Yellow
+        }
+        else {
+            Write-Host ('[launcher] 警告: "{0}" の runtime verify がエラーを返しました。' -f $Name) -ForegroundColor Yellow
+        }
+        return $false
     }
 
     Write-Host ('[launcher] 再作成異常: "{0}" を再作成しましたが、runtime から見つかりませんでした。' -f $Name) -ForegroundColor Red
@@ -1357,6 +1516,12 @@ function Repair-ZellijZombies {
         }
 
         if ($killTargets.Count -eq 0) {
+            if ($allZellijProcs.Count -gt 0) {
+                Write-Host '[repair] 分類可能な zombie / orphan server は見つかりませんでしたが、zellij runtime は残っています。' -ForegroundColor Yellow
+                Invoke-ZellijEmergencyReset -Reason 'repair では分類できない zellij runtime が残っています。' | Out-Null
+                return
+            }
+
             Write-Host '[repair] zombie / orphan server は検出されませんでした。' -ForegroundColor Green
             return
         }
