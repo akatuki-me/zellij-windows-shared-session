@@ -12,6 +12,20 @@ $script:ZellijPath = Join-Path $HOME '.local\bin\zellij.exe'
 $script:LauncherStatePath = Join-Path $env:ZELLIJ_SOCKET_DIR 'launcher_state.json'
 $script:LauncherStateLockPath = Join-Path $env:ZELLIJ_SOCKET_DIR 'launcher_state.lock'
 
+# ビルド識別子: 実機で動作しているコードバージョンを確認するための定数。
+# 新しいターミナルタブを開くたびに最新のスクリプトが読み込まれるが、
+# 既存タブで `zj` を再実行した場合は古い定義が残る可能性がある。
+$script:LauncherBuildId = 'watchdog-v1'
+
+# attach のハンドシェイクフェーズを監視する猶予時間（ミリ秒）。
+# この期間内に zellij の TUI が確立しなければハング判定の候補になる。
+$script:AttachWatchdogTimeoutMs = 15000
+
+# watchdog の probe 区間（2秒）で attach プロセスが消費すべき最小 CPU 時間（ミリ秒）。
+# TUI が確立済みならレンダリング・入力処理で継続的に CPU を使うが、
+# ハンドシェイクでブロック中のプロセスはデルタ ≈ 0 になる。
+$script:AttachWatchdogCpuThresholdMs = 50
+
 # --- ガード条件 ---
 
 # 既に Zellij 内なら何もしない（二重起動防止）
@@ -116,7 +130,7 @@ function Invoke-ZellijWithTimeout {
         if (-not $exited) {
             # タイムアウト: プロセスを強制終了して $null を返す
             $proc.Kill()
-            $proc.WaitForExit(2000)
+            [void]$proc.WaitForExit(2000)
             return $null
         }
         $output = Get-Content $tmpOut -Raw -ErrorAction SilentlyContinue
@@ -701,6 +715,124 @@ function Test-ZellijSessionResponsive {
     }
 }
 
+# foreground attach をタイムアウト付き watchdog で実行する。
+# ConPTY を保持したまま attach を開始し、ハンドシェイクが完了しなければ自動で中断する。
+#
+# 判定ロジック:
+#   1. Start-Process -NoNewWindow -PassThru で zellij attach を起動（ConPTY 継承、PID 取得可）
+#   2. WaitForExit($HandshakeTimeoutMs) でハンドシェイクフェーズを待つ
+#   3. タイムアウト後、2秒間の CPU 変化量（デルタ）を計測:
+#      - デルタが閾値未満 → ソケット read でブロック中と判断し kill（半死状態）
+#      - デルタが閾値以上 → TUI 確立済みとみなし、以後は無制限で WaitForExit()
+#
+# 制約:
+#   - ユーザーが zellij に接続して HandshakeTimeoutMs 以内に detach した場合は
+#     正常終了として扱われる（CPU チェックに進まない）
+#   - CPU デルタ閾値はヒューリスティクスであり、極端に低負荷な環境では誤判定の可能性がある
+function Invoke-ZellijAttachWithWatchdog {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name,
+        [int]$HandshakeTimeoutMs = $script:AttachWatchdogTimeoutMs,
+        [int]$CpuThresholdMs = $script:AttachWatchdogCpuThresholdMs
+    )
+
+    # Start-Process -NoNewWindow: 現在のコンソールハンドルを継承して子プロセスを起動。
+    # -PassThru: Process オブジェクトを返すため PID と CPU 計測が可能。
+    # stdin/stdout/stderr をリダイレクトしないため ConPTY が保持される。
+    $proc = $null
+    try {
+        $proc = Start-Process -FilePath $script:ZellijPath `
+            -ArgumentList @('attach', $Name) `
+            -NoNewWindow -PassThru
+    }
+    catch {
+        return [PSCustomObject]@{
+            Status   = 'start-failed'
+            ExitCode = $null
+            Message  = $_.Exception.Message
+        }
+    }
+
+    if (-not $proc) {
+        return [PSCustomObject]@{
+            Status   = 'start-failed'
+            ExitCode = $null
+            Message  = 'Start-Process が Process オブジェクトを返しませんでした。'
+        }
+    }
+
+    # Phase 1: ハンドシェイク猶予期間
+    # この間 PowerShell スレッドは WaitForExit でブロックされ stdin を読まないため、
+    # zellij が排他的にコンソール入力を受け取れる。
+    $exited = $proc.WaitForExit($HandshakeTimeoutMs)
+
+    if ($exited) {
+        # ハンドシェイク期間内にプロセスが終了（正常 detach、エラー、いずれも）
+        return [PSCustomObject]@{
+            Status   = 'completed'
+            ExitCode = $proc.ExitCode
+            Message  = ''
+        }
+    }
+
+    # Phase 2: タイムアウト — プロセスがまだ生存している
+    # CPU 総量ではなく短区間の CPU 変化量（デルタ）で判定する。
+    # 理由: プロセス起動時の初期ロード（DLL 読み込み等）で CPU 総量が閾値を超えるが、
+    #        ハングしたプロセスはその後 CPU を消費しない。
+    #        TUI が確立済みならレンダリング・入力処理で継続的に CPU を使う。
+    $cpuBefore = 0
+    $cpuAfter = 0
+    $probeMs = 2000
+    try {
+        $proc.Refresh()
+        $cpuBefore = $proc.TotalProcessorTime.TotalMilliseconds
+        Start-Sleep -Milliseconds $probeMs
+        # probe 中にプロセスが終了した場合は正常扱い
+        if ($proc.HasExited) {
+            return [PSCustomObject]@{
+                Status   = 'completed'
+                ExitCode = $proc.ExitCode
+                Message  = ''
+            }
+        }
+        $proc.Refresh()
+        $cpuAfter = $proc.TotalProcessorTime.TotalMilliseconds
+    }
+    catch {
+        # TotalProcessorTime が取得できない場合は安全側に倒して kill しない
+        $cpuAfter = [int]::MaxValue
+        $cpuBefore = 0
+    }
+
+    $cpuDelta = $cpuAfter - $cpuBefore
+
+    if ($cpuDelta -ge $CpuThresholdMs) {
+        # probe 区間で CPU を消費している → TUI 確立済みとみなし、以後は無制限で待機
+        $proc.WaitForExit()
+        return [PSCustomObject]@{
+            Status   = 'completed'
+            ExitCode = $proc.ExitCode
+            Message  = ''
+        }
+    }
+
+    # probe 区間の CPU デルタが閾値未満 → ハンドシェイクでブロック中（半死状態）と判定
+    try {
+        $proc.Kill()
+        [void]$proc.WaitForExit(3000)
+    }
+    catch {
+        # kill 失敗は無視（プロセスが既に終了した可能性）
+    }
+
+    return [PSCustomObject]@{
+        Status   = 'attach-timeout'
+        ExitCode = $null
+        Message  = ('attach プロセス (PID {0}) は {1}+{2}s 後に CPU デルタ {3:F0}ms（閾値 {4}ms 未満）のため強制停止しました。' -f $proc.Id, [int]($HandshakeTimeoutMs / 1000), [int]($probeMs / 1000), $cpuDelta, $CpuThresholdMs)
+    }
+}
+
 function Attach-ZellijSession {
     param(
         [Parameter(Mandatory)]
@@ -740,8 +872,39 @@ function Attach-ZellijSession {
         return $false
     }
 
-    & $script:ZellijPath attach $Name
-    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+    # attach を watchdog 付きで実行。
+    # health check（action query-tab-names）が通過しても、attach プロトコル自体が
+    # ハングする半死状態が zellij v0.44.0 Windows で観測されている。
+    # watchdog はハンドシェイクフェーズを CPU 消費量で監視し、ブロック検出時に自動中断する。
+    $watchdogResult = Invoke-ZellijAttachWithWatchdog -Name $Name
+
+    if ($watchdogResult.Status -eq 'attach-timeout') {
+        # health check は通過したが attach プロトコルがハング — 半死状態
+        Write-Host ('[launcher] {0}' -f $watchdogResult.Message) -ForegroundColor DarkYellow
+        if ($AllowEmergencyReset -and -not $RecoveryAttempted -and $RetryScript) {
+            $reason = ('"{0}" は health check に応答しましたが、attach が確立できませんでした（半死状態の可能性）。' -f $Name)
+            if (Invoke-ZellijEmergencyReset -Reason $reason -Name $Name) {
+                return (& $RetryScript)
+            }
+        }
+
+        if ($AllowEmergencyReset -and $RecoveryAttempted) {
+            Write-Host ('[launcher] attach 異常: "{0}" は緊急復旧後も attach を確立できませんでした。' -f $Name) -ForegroundColor Red
+        }
+        else {
+            Write-Host ('[launcher] 警告: "{0}" への attach がタイムアウトしました。' -f $Name) -ForegroundColor Yellow
+            Write-Host '[launcher] [r] repair か zellij runtime cleanup を検討してください。' -ForegroundColor Yellow
+        }
+        return $false
+    }
+
+    if ($watchdogResult.Status -eq 'start-failed') {
+        Write-Host ('[launcher] attach 起動失敗: {0}' -f $watchdogResult.Message) -ForegroundColor Red
+        return $false
+    }
+
+    # Status='completed': 正常終了（detach/セッション終了）またはエラー
+    if ($watchdogResult.ExitCode -and $watchdogResult.ExitCode -ne 0) {
         return $false
     }
     return $true
@@ -1656,7 +1819,7 @@ Start-LauncherStateBootstrap
 
 while (-not $script:launcherDone) {
     Write-Host ''
-    Write-Host ('zellij launcher (既定セッション: {0})' -f $defaultSession) -ForegroundColor Cyan
+    Write-Host ('zellij launcher (既定セッション: {0}) [build: {1}]' -f $defaultSession, $script:LauncherBuildId) -ForegroundColor Cyan
     Write-Host '  [Enter] 既定セッションを開く'
     Write-Host '  [e]     既存セッションを選ぶ'
     Write-Host '  [n]     新しいセッションを作成'
