@@ -1,13 +1,24 @@
-# Zellij Session Creation Broker
-# デスクトップセッションで常駐し、SSH 側からのセッション作成リクエストを処理する。
-# SSH ログオンセッションで作成された named pipe はデスクトップからアクセスできないため、
-# このブローカーがデスクトップ権限でセッションを作成し、双方向の attach を可能にする。
+# Zellij Session Broker
+# デスクトップセッションで常駐し、SSH 側からのセッション操作リクエストを処理する。
+# SSH ログオンセッションから named pipe 経由の zellij IPC にアクセスできないため、
+# このブローカーがデスクトップ権限で全操作を仲介し、双方向の操作を可能にする。
+#
+# リクエスト形式（create-request.txt に 1 行）:
+#   list                → list-sessions 結果を返す
+#   create <name>       → セッション作成（既存なら exists として OK を返す）
+#   <name>              → 後方互換: create <name> と同等に扱う
+#
+# レスポンス形式（create-response.txt に書き込み）:
+#   OK:list:<csv>       → セッション一覧（カンマ区切り、なければ空）
+#   OK:create:<name>    → 新規作成成功
+#   OK:exists:<name>    → 既に存在（正常扱い）
+#   ERROR:<message>     → 失敗
 #
 # ライフサイクル:
 #   - Windows ログオン時にタスクスケジューラから自動起動（Register-ZellijBrokerTask で登録）
 #   - 内部例外時は自己修復ループで自動復帰（circuit breaker 付き）
 #   - ログオフまたは Stop-Process で停止
-#   - ブローカー停止中は SSH からの新規セッション作成が不可（attach は可能）
+#   - ブローカー停止中は SSH からのセッション操作が不可（PC 側は影響なし）
 #   - ランチャーがブローカー不在を検知した場合、タスクスケジューラ経由で自動起動を試みる
 
 [CmdletBinding()]
@@ -72,6 +83,99 @@ $cleanupBlock = {
 
 Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action $cleanupBlock | Out-Null
 
+# --- タイムアウト付き zellij 実行 ---
+
+# zellij コマンドをタイムアウト付きで実行する。
+# broker のメインループがブロックされないよう、全ての zellij 呼び出しはこれを経由する。
+function Invoke-BrokerZellijCommand {
+    param(
+        [Parameter(Mandatory)]
+        [string[]]$Arguments,
+        [int]$TimeoutMs = 5000
+    )
+
+    $tmpOut = [IO.Path]::GetTempFileName()
+    $tmpErr = [IO.Path]::GetTempFileName()
+    try {
+        $proc = Start-Process -FilePath $zellijPath `
+            -ArgumentList $Arguments `
+            -RedirectStandardOutput $tmpOut `
+            -RedirectStandardError $tmpErr `
+            -NoNewWindow -PassThru
+        $exited = $proc.WaitForExit($TimeoutMs)
+        if (-not $exited) {
+            $proc.Kill()
+            [void]$proc.WaitForExit(2000)
+            return $null
+        }
+        $output = Get-Content $tmpOut -Raw -ErrorAction SilentlyContinue
+        $errorOutput = Get-Content $tmpErr -Raw -ErrorAction SilentlyContinue
+        return [PSCustomObject]@{
+            Output      = if ($output) { $output } else { '' }
+            ErrorOutput = if ($errorOutput) { $errorOutput } else { '' }
+            ExitCode    = $proc.ExitCode
+        }
+    }
+    finally {
+        Remove-Item $tmpOut, $tmpErr -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- コマンドハンドラ ---
+
+# list-sessions をデスクトップ権限で実行し、セッション名一覧を返す。
+function Invoke-BrokerList {
+    $result = Invoke-BrokerZellijCommand -Arguments @('list-sessions','--short','--no-formatting')
+    if ($null -eq $result) {
+        return 'ERROR:list-sessions timed out'
+    }
+    if ($result.ExitCode -ne 0) {
+        $text = (($result.Output, $result.ErrorOutput) -join ' ').Trim()
+        if ($text -match 'No active zellij sessions') {
+            return 'OK:list:'
+        }
+        return ('ERROR:list-sessions failed (exit {0}): {1}' -f $result.ExitCode, $text)
+    }
+    $sessions = @($result.Output -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    return ('OK:list:{0}' -f ($sessions -join ','))
+}
+
+# セッションを作成する。既に存在する場合は exists として OK を返す（冪等）。
+function Invoke-BrokerCreate {
+    param([string]$Name)
+
+    if (-not $Name -or $Name -notmatch '^[A-Za-z0-9._-]+$') {
+        return 'ERROR:Invalid session name'
+    }
+
+    # 既存セッションの確認（desktop 権限なので list-sessions が使える）
+    $listResult = Invoke-BrokerZellijCommand -Arguments @('list-sessions','--short','--no-formatting')
+    $existingSessions = @()
+    if ($null -ne $listResult -and $listResult.ExitCode -eq 0) {
+        $existingSessions = @($listResult.Output -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    }
+
+    if ($existingSessions -contains $Name) {
+        Write-Host "[broker] Session '$Name' already exists." -ForegroundColor DarkYellow
+        return ('OK:exists:{0}' -f $Name)
+    }
+
+    Write-Host "[broker] Creating session: $Name" -ForegroundColor Cyan
+    $createResult = Invoke-BrokerZellijCommand -Arguments @('attach','--create-background',$Name) -TimeoutMs 10000
+    if ($null -eq $createResult) {
+        Write-Host "[broker] Create timed out for '$Name'" -ForegroundColor Red
+        return 'ERROR:create timed out'
+    }
+    if ($createResult.ExitCode -eq 0) {
+        Write-Host "[broker] Session '$Name' created." -ForegroundColor Green
+        return ('OK:create:{0}' -f $Name)
+    }
+    else {
+        Write-Host "[broker] Failed to create '$Name': exit code $($createResult.ExitCode)" -ForegroundColor Red
+        return ('ERROR:create failed (exit {0})' -f $createResult.ExitCode)
+    }
+}
+
 # 自己修復ループ（circuit breaker: 60 秒以内に 5 回クラッシュで終了）
 $maxCrashes = 5
 $crashWindow = [TimeSpan]::FromSeconds(60)
@@ -84,28 +188,29 @@ try {
 
             while ($true) {
                 if (Test-Path $requestFile) {
-                    $sessionName = (Get-Content $requestFile -First 1).Trim()
+                    $rawRequest = (Get-Content $requestFile -First 1).Trim()
                     Remove-Item $requestFile -Force
 
-                    if ($sessionName -and $sessionName -match '^[A-Za-z0-9._-]+$') {
-                        Write-Host "[broker] Creating session: $sessionName" -ForegroundColor Cyan
-
-                        & $zellijPath attach --create-background $sessionName 2>$null
-                        $success = $LASTEXITCODE -eq 0
-
-                        if ($success) {
-                            Set-Content -Path $responseFile -Value "OK:$sessionName"
-                            Write-Host "[broker] Session '$sessionName' created." -ForegroundColor Green
-                        }
-                        else {
-                            Set-Content -Path $responseFile -Value "ERROR:exit code $LASTEXITCODE"
-                            Write-Host "[broker] Failed to create '$sessionName': exit code $LASTEXITCODE" -ForegroundColor Red
-                        }
+                    # コマンド解析: "command arg" 形式。コマンドなしはセッション名（後方互換）
+                    $command = ''
+                    $arg = ''
+                    if ($rawRequest -match '^(list|create)\s*(.*)$') {
+                        $command = $Matches[1]
+                        $arg = $Matches[2].Trim()
                     }
                     else {
-                        Set-Content -Path $responseFile -Value "ERROR:Invalid session name"
-                        Write-Host "[broker] Invalid session name: '$sessionName'" -ForegroundColor Red
+                        # 後方互換: セッション名だけの場合は create として扱う
+                        $command = 'create'
+                        $arg = $rawRequest
                     }
+
+                    $response = switch ($command) {
+                        'list'   { Invoke-BrokerList }
+                        'create' { Invoke-BrokerCreate -Name $arg }
+                        default  { 'ERROR:Unknown command' }
+                    }
+
+                    Set-Content -Path $responseFile -Value $response
                 }
 
                 # ハートビート書き込み（ランチャーが鮮度で生存判定する）

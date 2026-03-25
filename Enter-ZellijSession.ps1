@@ -148,10 +148,24 @@ function Invoke-ZellijWithTimeout {
 
 # runtime の session 一覧を状態付きで返す。
 # `list-sessions` の empty/timeout/error を区別し、以後の state 判断で握り潰さない。
+# SSH 接続時は named pipe ACL を迂回するため、broker 経由で desktop 権限の結果を取得する。
 function Get-RuntimeSessionNames {
     param(
         [int]$TimeoutMs = 5000
     )
+
+    # SSH 接続時は broker 経由で list-sessions を実行する。
+    # SSH から直接 list-sessions を呼んでも named pipe ACL で session が見えないため。
+    if ($env:SSH_CONNECTION) {
+        $brokerResult = Request-BrokerListSessions
+        return [PSCustomObject]@{
+            Status      = $brokerResult.Status
+            Sessions    = $brokerResult.Sessions
+            ExitCode    = $null
+            Output      = ''
+            ErrorOutput = ''
+        }
+    }
 
     if (-not (Test-Path $script:ZellijPath)) {
         return [PSCustomObject]@{
@@ -643,12 +657,13 @@ function Ensure-BrokerRunning {
     return $false
 }
 
-function Request-BrokerCreateSession {
-    # SSH 経由で新規セッションを作る場合、ブローカー経由でデスクトップ権限で作成する。
-    # デスクトップ権限で作成された named pipe はどちらのログオンセッションからも attach 可能。
+# broker にリクエストを送信し、レスポンスを待つ共通基盤。
+# 各コマンド関数はこれを呼び、レスポンス文字列を自前で解析する。
+function Send-BrokerRequest {
     param(
         [Parameter(Mandatory)]
-        [string]$Name
+        [string]$Command,
+        [int]$TimeoutMs = 10000
     )
 
     $brokerDir = Join-Path $HOME '.local\share\zellij\broker'
@@ -657,39 +672,109 @@ function Request-BrokerCreateSession {
 
     # ブローカー生存チェック → 不在なら自動起動
     if (-not (Ensure-BrokerRunning)) {
-        Write-Host 'Broker を起動できませんでした。PC 側からセッションを作成してください。' -ForegroundColor Red
-        return $false
+        return [PSCustomObject]@{ Status = 'broker-unavailable'; Response = '' }
     }
 
     # 古いレスポンスを削除
     if (Test-Path $responseFile) { Remove-Item $responseFile -Force }
 
     # リクエスト送信
-    Set-Content -Path $requestFile -Value $Name
+    Set-Content -Path $requestFile -Value $Command
 
-    # レスポンス待機（最大 10 秒）
+    # レスポンス待機
     $waited = 0
-    while (-not (Test-Path $responseFile) -and $waited -lt 10000) {
+    while (-not (Test-Path $responseFile) -and $waited -lt $TimeoutMs) {
         Start-Sleep -Milliseconds 200
         $waited += 200
     }
 
     if (-not (Test-Path $responseFile)) {
-        Write-Host 'Broker が 10 秒以内に応答しませんでした。' -ForegroundColor Red
-        return $false
+        return [PSCustomObject]@{ Status = 'timeout'; Response = '' }
     }
 
     $response = (Get-Content $responseFile -First 1).Trim()
     Remove-Item $responseFile -Force
 
-    # セッション名の完全一致で検証（古い別セッションのレスポンス混入を防ぐ）
-    if ($response -eq "OK:$Name") {
-        return $true
+    if ($response.StartsWith('OK:')) {
+        return [PSCustomObject]@{ Status = 'ok'; Response = $response.Substring(3) }
+    }
+    elseif ($response.StartsWith('ERROR:')) {
+        return [PSCustomObject]@{ Status = 'error'; Response = $response.Substring(6) }
     }
     else {
-        Write-Host ('Broker エラー: {0}' -f $response) -ForegroundColor Red
+        return [PSCustomObject]@{ Status = 'unknown'; Response = $response }
+    }
+}
+
+# broker 経由でセッション一覧を取得する（SSH 用）。
+# named pipe ACL を迂回し、デスクトップ権限の list-sessions 結果を返す。
+function Request-BrokerListSessions {
+    $result = Send-BrokerRequest -Command 'list'
+
+    if ($result.Status -eq 'broker-unavailable') {
+        Write-Host '[launcher] Broker を起動できません。セッション一覧を取得できません。' -ForegroundColor Red
+        return [PSCustomObject]@{
+            Status   = 'error'
+            Sessions = @()
+        }
+    }
+    if ($result.Status -eq 'timeout') {
+        Write-Host '[launcher] Broker が応答しませんでした。' -ForegroundColor Red
+        return [PSCustomObject]@{
+            Status   = 'timeout'
+            Sessions = @()
+        }
+    }
+    if ($result.Status -ne 'ok') {
+        Write-Host ('[launcher] Broker エラー: {0}' -f $result.Response) -ForegroundColor Red
+        return [PSCustomObject]@{
+            Status   = 'error'
+            Sessions = @()
+        }
+    }
+
+    # Response = "list:<csv>" — list: プレフィックスの後にカンマ区切りのセッション名
+    $csv = ''
+    if ($result.Response.StartsWith('list:')) {
+        $csv = $result.Response.Substring(5)
+    }
+    $sessions = @()
+    if ($csv) {
+        $sessions = @($csv -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    }
+
+    return [PSCustomObject]@{
+        Status   = if ($sessions.Count -gt 0) { 'success' } else { 'empty' }
+        Sessions = $sessions
+    }
+}
+
+function Request-BrokerCreateSession {
+    # SSH 経由で新規セッションを作る場合、ブローカー経由でデスクトップ権限で作成する。
+    # デスクトップ権限で作成された named pipe はどちらのログオンセッションからも attach 可能。
+    # 既にセッションが存在する場合も OK（冪等）。
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    $result = Send-BrokerRequest -Command ('create {0}' -f $Name)
+
+    if ($result.Status -eq 'broker-unavailable') {
+        Write-Host 'Broker を起動できませんでした。PC 側からセッションを作成してください。' -ForegroundColor Red
         return $false
     }
+    if ($result.Status -eq 'timeout') {
+        Write-Host 'Broker が 10 秒以内に応答しませんでした。' -ForegroundColor Red
+        return $false
+    }
+    if ($result.Status -ne 'ok') {
+        Write-Host ('Broker エラー: {0}' -f $result.Response) -ForegroundColor Red
+        return $false
+    }
+
+    # Response = "create:<name>" or "exists:<name>"
+    return $true
 }
 
 # 対話 attach を担当する。
