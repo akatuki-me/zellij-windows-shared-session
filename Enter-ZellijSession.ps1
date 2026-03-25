@@ -764,88 +764,383 @@ function Open-DefaultSession {
     return $false
 }
 
+# state と runtime を突き合わせ、managed/foreign/anomaly の一覧を作る。
+# 以後の existing/delete/repair が同じ分類規則を使えるようにする。
+function Get-SessionInventory {
+    $stateInfo = Read-LauncherState
+    $runtimeResult = Get-RuntimeSessionNames
+
+    $managedRecords = @()
+    if ($stateInfo.Status -eq 'ok') {
+        $managedRecords = @($stateInfo.State.sessions)
+    }
+
+    $managedNames = @($managedRecords | ForEach-Object { $_.name })
+    $managedPresent = @()
+    $managedMissing = @()
+    $managedUnknown = @()
+    $foreignSessions = @()
+
+    if ($runtimeResult.Status -in @('success','empty')) {
+        foreach ($record in $managedRecords) {
+            if ($runtimeResult.Sessions -contains $record.name) {
+                $managedPresent += $record
+            }
+            else {
+                $managedMissing += $record
+            }
+        }
+        $foreignSessions = @($runtimeResult.Sessions | Where-Object { $_ -notin $managedNames })
+    }
+    else {
+        $managedUnknown = $managedRecords
+    }
+
+    return [PSCustomObject]@{
+        StateInfo       = $stateInfo
+        Runtime         = $runtimeResult
+        ManagedPresent  = $managedPresent
+        ManagedMissing  = $managedMissing
+        ManagedUnknown  = $managedUnknown
+        ForeignSessions = $foreignSessions
+    }
+}
+
+# 非対話系の zellij 管理コマンドを実行する。
+# delete/kill は foreground attach ではないため、タイムアウトで固めず結果だけを呼び出し元へ返す。
+function Invoke-ZellijControlCommand {
+    param(
+        [Parameter(Mandatory)]
+        [string[]]$Arguments,
+        [Parameter(Mandatory)]
+        [string]$Description,
+        [int]$TimeoutMs = 10000
+    )
+
+    $invokeResult = Invoke-ZellijWithTimeout -Arguments $Arguments -TimeoutMs $TimeoutMs
+    if ($null -eq $invokeResult) {
+        Write-Host ('[launcher] {0} timed out.' -f $Description) -ForegroundColor Yellow
+        return [PSCustomObject]@{
+            Succeeded = $false
+            Reason    = 'timeout'
+        }
+    }
+    if ($invokeResult.ExitCode -ne 0) {
+        $details = (($invokeResult.Output, $invokeResult.ErrorOutput) -join ' ').Trim()
+        if ($details) {
+            Write-Host ('[launcher] {0} returned an error: {1}' -f $Description, $details) -ForegroundColor Yellow
+        }
+        return [PSCustomObject]@{
+            Succeeded = $false
+            Reason    = 'error'
+        }
+    }
+
+    return [PSCustomObject]@{
+        Succeeded = $true
+        Reason    = 'ok'
+    }
+}
+
+# managed-missing セッションの runtime 復元を行う。
+# state は維持したまま recreate し、verify が degraded でも attach 優先で戻せるようにする。
+function Restore-ManagedSessionAndAttach {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    $createResult = Start-ZellijRuntimeCreate -Name $Name
+    if (-not $createResult.Succeeded) {
+        return $false
+    }
+
+    $verifyResult = Get-RuntimeSessionNames
+    if ($verifyResult.Status -eq 'success' -and $verifyResult.Sessions -contains $Name) {
+        return (Attach-ZellijSession -Name $Name)
+    }
+    if ($verifyResult.Status -in @('timeout','error')) {
+        Write-Host ('[launcher] Warning: runtime verification for recreated session "{0}" is unavailable. Trying direct attach.' -f $Name) -ForegroundColor Yellow
+        return (Attach-ZellijSession -Name $Name)
+    }
+
+    Write-Host ('[launcher] Recreate anomaly: runtime did not report "{0}" after recreate.' -f $Name) -ForegroundColor Red
+    return $false
+}
+
+# foreign セッションを launcher state へ取り込み、そのまま attach する。
+# state 記録に失敗しても利用開始は止めず、次回も foreign として扱えるようにする。
+function Import-ForeignSessionAndAttach {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    $confirm = Read-Host ('Import "{0}" into launcher state and attach? (yes to confirm)' -f $Name)
+    if ($confirm -ne 'yes') {
+        return $false
+    }
+
+    $stateResult = Add-ManagedSessionRecord -Name $Name -Origin 'imported' -CreatedVia 'import'
+    if (-not $stateResult.Succeeded) {
+        Write-Host ('[launcher] Warning: "{0}" will be attached without state registration.' -f $Name) -ForegroundColor Yellow
+    }
+
+    return (Attach-ZellijSession -Name $Name)
+}
+
+# managed-missing セッションの選択時に recreate/unmanage/cancel を処理する。
+# 正本に存在するはずのセッションを、runtime 復元するか state から外すかを明示的に選ばせる。
+function Resolve-ManagedMissingSession {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    while ($true) {
+        Write-Host ''
+        Write-Host ('Managed session "{0}" is missing from runtime.' -f $Name) -ForegroundColor Yellow
+        Write-Host '  [r] recreate runtime session'
+        Write-Host '  [u] unmanage from launcher state'
+        Write-Host '  [Enter] cancel'
+        $choice = Read-Host 'Selection'
+
+        if ([string]::IsNullOrWhiteSpace($choice)) {
+            return $false
+        }
+
+        switch ($choice.Trim().ToLowerInvariant()) {
+            'r' { return (Restore-ManagedSessionAndAttach -Name $Name) }
+            'u' {
+                $confirm = Read-Host ('Remove "{0}" from launcher state only? (yes to confirm)' -f $Name)
+                if ($confirm -ne 'yes') {
+                    return $false
+                }
+                $stateResult = Remove-ManagedSessionRecord -Name $Name
+                if ($stateResult.Succeeded) {
+                    Write-Host ('[launcher] "{0}" was removed from launcher state.' -f $Name) -ForegroundColor Green
+                }
+                return $false
+            }
+            default { Write-Host 'Unknown selection.' -ForegroundColor Yellow }
+        }
+    }
+}
+
+# existing メニュー全体を処理する。
+# runtime 正常時は managed/foreign/anomaly を出し分け、runtime degraded 時は managed/status unknown のみを扱う。
 function Select-ExistingSession {
     while ($true) {
-        $sessions = @(Get-ZellijSessionNames)
-        if (-not $sessions) {
-            Write-Host 'No existing zellij sessions were found.' -ForegroundColor Yellow
-            return $null
+        $inventory = Get-SessionInventory
+        if ($inventory.StateInfo.Status -eq 'malformed') {
+            Write-Host ('[launcher] State file is malformed: {0}' -f $inventory.StateInfo.Message) -ForegroundColor Red
         }
 
         Write-Host ''
         Write-Host 'Existing sessions:' -ForegroundColor Cyan
-        for ($i = 0; $i -lt $sessions.Count; $i++) {
-            Write-Host ('  {0}. {1}' -f ($i + 1), $sessions[$i])
+
+        $entries = [System.Collections.Generic.List[PSCustomObject]]::new()
+        if ($inventory.Runtime.Status -in @('success','empty')) {
+            if ($inventory.ManagedPresent.Count -gt 0) {
+                Write-Host 'Managed:' -ForegroundColor Green
+                foreach ($record in $inventory.ManagedPresent) {
+                    $entries.Add([PSCustomObject]@{ Name = $record.name; Kind = 'managed-present' })
+                    Write-Host ('  {0}. [managed] {1}' -f $entries.Count, $record.name)
+                }
+            }
+
+            if ($inventory.ForeignSessions.Count -gt 0) {
+                Write-Host 'Foreign:' -ForegroundColor DarkYellow
+                foreach ($name in $inventory.ForeignSessions) {
+                    $entries.Add([PSCustomObject]@{ Name = $name; Kind = 'foreign' })
+                    Write-Host ('  {0}. [foreign] {1}' -f $entries.Count, $name)
+                }
+            }
+
+            if ($inventory.ManagedMissing.Count -gt 0) {
+                Write-Host 'Anomalies:' -ForegroundColor Yellow
+                foreach ($record in $inventory.ManagedMissing) {
+                    $entries.Add([PSCustomObject]@{ Name = $record.name; Kind = 'managed-missing' })
+                    Write-Host ('  {0}. [anomaly] {1} (managed missing)' -f $entries.Count, $record.name)
+                }
+            }
+        }
+        else {
+            Write-Host ('[launcher] Warning: runtime sessions could not be verified ({0}).' -f $inventory.Runtime.Status) -ForegroundColor Yellow
+            if ($inventory.ManagedUnknown.Count -gt 0) {
+                foreach ($record in $inventory.ManagedUnknown) {
+                    $entries.Add([PSCustomObject]@{ Name = $record.name; Kind = 'managed-unknown' })
+                    Write-Host ('  {0}. [managed / status unknown] {1}' -f $entries.Count, $record.name)
+                }
+            }
+            Write-Host '  Foreign runtime sessions are unavailable until runtime recovers.' -ForegroundColor DarkYellow
+        }
+
+        if ($entries.Count -eq 0) {
+            Write-Host 'No selectable sessions were found.' -ForegroundColor Yellow
+            return $false
         }
 
         $selection = Read-Host 'Select session number or name (blank to cancel)'
         if ([string]::IsNullOrWhiteSpace($selection)) {
-            return $null
+            return $false
         }
 
+        $selectedEntry = $null
         $index = 0
         if ([int]::TryParse($selection, [ref]$index)) {
-            if ($index -ge 1 -and $index -le $sessions.Count) {
-                return $sessions[$index - 1]
+            if ($index -ge 1 -and $index -le $entries.Count) {
+                $selectedEntry = $entries[$index - 1]
             }
         }
-        elseif ($sessions -contains $selection) {
-            return $selection
+        else {
+            $selectedEntry = @($entries | Where-Object { $_.Name -eq $selection } | Select-Object -First 1)
         }
 
-        Write-Host 'Invalid session selection.' -ForegroundColor Yellow
+        if (-not $selectedEntry) {
+            Write-Host 'Invalid session selection.' -ForegroundColor Yellow
+            continue
+        }
+
+        switch ($selectedEntry.Kind) {
+            'managed-present' { return (Attach-ZellijSession -Name $selectedEntry.Name) }
+            'foreign' { return (Import-ForeignSessionAndAttach -Name $selectedEntry.Name) }
+            'managed-missing' { return (Resolve-ManagedMissingSession -Name $selectedEntry.Name) }
+            'managed-unknown' {
+                Write-Host ('[launcher] Warning: runtime status is unknown. Trying to attach "{0}" directly.' -f $selectedEntry.Name) -ForegroundColor Yellow
+                $attached = Attach-ZellijSession -Name $selectedEntry.Name
+                if (-not $attached) {
+                    Write-Host '[launcher] Attach failed while runtime status was unknown. Try [r] repair.' -ForegroundColor Red
+                }
+                return $attached
+            }
+        }
     }
 }
 
+# managed セッション 1 件の削除を処理する。
+# runtime present なら runtime/state 両方、managed-missing なら state only removal を行う。
+function Remove-OneManagedSession {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name,
+        [Parameter(Mandatory)]
+        [ValidateSet('present','missing')]
+        [string]$Status,
+        [switch]$SkipPrompt
+    )
+
+    if ($Status -eq 'missing') {
+        if (-not $SkipPrompt) {
+            $confirm = Read-Host ('Session "{0}" is missing from runtime. Remove it from launcher state only? (yes to confirm)' -f $Name)
+            if ($confirm -ne 'yes') {
+                return $false
+            }
+        }
+        $stateResult = Remove-ManagedSessionRecord -Name $Name
+        if ($stateResult.Succeeded) {
+            Write-Host ('[launcher] Removed "{0}" from launcher state.' -f $Name) -ForegroundColor Green
+            return $true
+        }
+        return $false
+    }
+
+    if (-not $SkipPrompt) {
+        $confirm = Read-Host ('Delete managed session "{0}" from runtime and launcher state? (yes to confirm)' -f $Name)
+        if ($confirm -ne 'yes') {
+            return $false
+        }
+    }
+
+    Invoke-ZellijControlCommand -Arguments @('kill-session',$Name) -Description ('kill-session {0}' -f $Name) | Out-Null
+    Invoke-ZellijControlCommand -Arguments @('delete-session',$Name,'--force') -Description ('delete-session {0}' -f $Name) | Out-Null
+
+    $verifyResult = Get-RuntimeSessionNames
+    if ($verifyResult.Status -notin @('success','empty')) {
+        Write-Host ('[launcher] Warning: delete verification for "{0}" is unavailable. Launcher state was not changed.' -f $Name) -ForegroundColor Yellow
+        return $false
+    }
+    if ($verifyResult.Sessions -contains $Name) {
+        Write-Host ('[launcher] "{0}" is still present in runtime. Launcher state was not changed.' -f $Name) -ForegroundColor Yellow
+        return $false
+    }
+
+    $stateResult = Remove-ManagedSessionRecord -Name $Name
+    if ($stateResult.Succeeded) {
+        Write-Host ('[launcher] Deleted "{0}" from runtime and launcher state.' -f $Name) -ForegroundColor Green
+        return $true
+    }
+    return $false
+}
+
+# managed セッションのみを削除対象にする delete UI。
+# foreign を巻き込まず、managed-missing は state only removal として明示的に扱う。
 function Remove-ZellijSessions {
     while ($true) {
-        $sessions = @(Get-ZellijSessionNames)
-        if (-not $sessions) {
-            Write-Host 'No sessions to delete.' -ForegroundColor Yellow
+        $inventory = Get-SessionInventory
+        if ($inventory.StateInfo.Status -eq 'malformed') {
+            Write-Host ('[launcher] State file is malformed: {0}' -f $inventory.StateInfo.Message) -ForegroundColor Red
+            return
+        }
+        if ($inventory.Runtime.Status -notin @('success','empty')) {
+            Write-Host ('[launcher] Delete is unavailable because runtime status is {0}.' -f $inventory.Runtime.Status) -ForegroundColor Yellow
             return
         }
 
+        $entries = [System.Collections.Generic.List[PSCustomObject]]::new()
         Write-Host ''
-        Write-Host 'Sessions:' -ForegroundColor Cyan
-        for ($i = 0; $i -lt $sessions.Count; $i++) {
-            Write-Host ('  {0}. {1}' -f ($i + 1), $sessions[$i])
+        Write-Host 'Managed sessions:' -ForegroundColor Cyan
+
+        foreach ($record in $inventory.ManagedPresent) {
+            $entries.Add([PSCustomObject]@{ Name = $record.name; Status = 'present' })
+            Write-Host ('  {0}. [present] {1}' -f $entries.Count, $record.name)
         }
-        Write-Host ('  {0}. [Delete ALL]' -f ($sessions.Count + 1)) -ForegroundColor Red
+        foreach ($record in $inventory.ManagedMissing) {
+            $entries.Add([PSCustomObject]@{ Name = $record.name; Status = 'missing' })
+            Write-Host ('  {0}. [missing] {1}' -f $entries.Count, $record.name)
+        }
+
+        if ($entries.Count -eq 0) {
+            Write-Host 'No managed sessions to delete.' -ForegroundColor Yellow
+            return
+        }
+
+        $deleteAllIndex = $entries.Count + 1
+        Write-Host ('  {0}. [Delete ALL managed]' -f $deleteAllIndex) -ForegroundColor Red
 
         $selection = Read-Host 'Delete which? (number, name, or blank to cancel)'
         if ([string]::IsNullOrWhiteSpace($selection)) {
             return
         }
 
+        $selectedEntry = $null
         $index = 0
-        $targetName = $null
-
         if ([int]::TryParse($selection, [ref]$index)) {
-            if ($index -eq $sessions.Count + 1) {
-                $confirm = Read-Host 'Delete ALL sessions? (yes to confirm)'
-                if ($confirm -eq 'yes') {
-                    & $script:ZellijPath kill-all-sessions --yes 2>$null
-                    & $script:ZellijPath delete-all-sessions --yes --force 2>$null
-                    Write-Host 'All sessions deleted.' -ForegroundColor Green
+            if ($index -eq $deleteAllIndex) {
+                $confirm = Read-Host 'Delete ALL managed sessions? (yes to confirm)'
+                if ($confirm -ne 'yes') {
+                    return
+                }
+                foreach ($entry in $entries) {
+                    Remove-OneManagedSession -Name $entry.Name -Status $entry.Status -SkipPrompt | Out-Null
                 }
                 return
             }
-            elseif ($index -ge 1 -and $index -le $sessions.Count) {
-                $targetName = $sessions[$index - 1]
+            if ($index -ge 1 -and $index -le $entries.Count) {
+                $selectedEntry = $entries[$index - 1]
             }
         }
-        elseif ($sessions -contains $selection) {
-            $targetName = $selection
+        else {
+            $selectedEntry = @($entries | Where-Object { $_.Name -eq $selection } | Select-Object -First 1)
         }
 
-        if ($targetName) {
-            & $script:ZellijPath kill-session $targetName 2>$null
-            & $script:ZellijPath delete-session $targetName --force 2>$null
-            Write-Host ('Session "{0}" deleted.' -f $targetName) -ForegroundColor Green
-        }
-        else {
+        if (-not $selectedEntry) {
             Write-Host 'Invalid selection.' -ForegroundColor Yellow
+            continue
         }
+
+        Remove-OneManagedSession -Name $selectedEntry.Name -Status $selectedEntry.Status | Out-Null
+        return
     }
 }
 
@@ -896,18 +1191,28 @@ function Repair-ZellijZombies {
         Write-Host '--- zellij repair: diagnosing... ---' -ForegroundColor Cyan
 
         $contractDir = Join-Path $env:ZELLIJ_SOCKET_DIR 'contract_version_1'
-
-        # --- list-sessions をタイムアウト付きで直接呼ぶ（タイムアウト区別のため Get-ZellijSessionNames は使わない）---
-        $listTimedOut = $false
-        $healthySessions = @()
-        $invokeResult = Invoke-ZellijWithTimeout -Arguments @('list-sessions','--short','--no-formatting')
-        if ($null -eq $invokeResult) {
-            $listTimedOut = $true
-            Write-Host '[repair] Warning: list-sessions did not respond within 5s.' -ForegroundColor Yellow
+        $inventory = Get-SessionInventory
+        if ($inventory.StateInfo.Status -eq 'malformed') {
+            Write-Host ('[repair] State file is malformed: {0}' -f $inventory.StateInfo.Message) -ForegroundColor Red
         }
-        elseif ($invokeResult.ExitCode -eq 0 -and $invokeResult.Output) {
-            $healthySessions = @($invokeResult.Output) | ForEach-Object { $_ -split "`n" } |
-                ForEach-Object { $_.Trim() } | Where-Object { $_ }
+
+        if ($inventory.Runtime.Status -in @('success','empty')) {
+            foreach ($record in $inventory.ManagedMissing) {
+                Write-Host ('  MANAGED-MISSING  {0}' -f $record.name) -ForegroundColor Yellow
+            }
+            foreach ($name in $inventory.ForeignSessions) {
+                Write-Host ('  FOREIGN         {0}' -f $name) -ForegroundColor DarkYellow
+            }
+        }
+        elseif ($inventory.ManagedUnknown.Count -gt 0) {
+            Write-Host ('[repair] Runtime session list is unavailable ({0}); managed runtime status is unknown.' -f $inventory.Runtime.Status) -ForegroundColor Yellow
+        }
+
+        # --- list-sessions の扱いを success/empty/timeout/error で分ける ---
+        $listUnknown = $inventory.Runtime.Status -in @('timeout','error')
+        $healthySessions = if ($inventory.Runtime.Status -eq 'success') { @($inventory.Runtime.Sessions) } else { @() }
+        if ($listUnknown) {
+            Write-Host ('[repair] Warning: runtime session list is unavailable ({0}).' -f $inventory.Runtime.Status) -ForegroundColor Yellow
         }
 
         # kill 候補と表示専用を分けて収集
@@ -946,8 +1251,8 @@ function Repair-ZellijZombies {
             }
 
             # list-sessions の結果と突合
-            if ($listTimedOut) {
-                # タイムアウト時は正常/異常の判定不能 → UNKNOWN
+            if ($listUnknown) {
+                # timeout/error 時は正常/異常の判定不能 → UNKNOWN
                 $killTargets.Add([PSCustomObject]@{
                     Label   = 'UNKNOWN'
                     Session = $sessionName
@@ -1091,11 +1396,8 @@ while (-not $script:launcherDone) {
         if ($ok -ne $false) { $script:launcherDone = $true }
     }
     elseif ($choice.Trim().ToLowerInvariant() -eq 'e') {
-        $existing = Select-ExistingSession
-        if ($existing) {
-            $ok = Attach-ZellijSession -Name $existing
-            if ($ok -ne $false) { $script:launcherDone = $true }
-        }
+        $ok = Select-ExistingSession
+        if ($ok -ne $false) { $script:launcherDone = $true }
     }
     elseif ($choice.Trim().ToLowerInvariant() -eq 'n') {
         $name = New-SessionName
