@@ -613,6 +613,36 @@ function Test-BrokerAlive {
     }
 }
 
+# ブローカーの生存を確認し、停止中ならタスクスケジューラ経由で起動を試みる。
+# SSH 側ではセッション作成に必須、PC 側では SSH ユーザーのために確認する。
+# 起動失敗は呼び出し元に $false で返し、launcher の動作は止めない。
+function Ensure-BrokerRunning {
+    param(
+        [int]$WaitTimeoutMs = 10000
+    )
+
+    if (Test-BrokerAlive) {
+        return $true
+    }
+
+    # タスクスケジューラ経由で起動を試みる
+    try {
+        Start-ScheduledTask -TaskName 'ZellijSessionBroker' -ErrorAction SilentlyContinue
+    }
+    catch {
+        return $false
+    }
+
+    $deadline = [datetime]::UtcNow.AddMilliseconds($WaitTimeoutMs)
+    while ([datetime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 500
+        if (Test-BrokerAlive) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Request-BrokerCreateSession {
     # SSH 経由で新規セッションを作る場合、ブローカー経由でデスクトップ権限で作成する。
     # デスクトップ権限で作成された named pipe はどちらのログオンセッションからも attach 可能。
@@ -625,26 +655,10 @@ function Request-BrokerCreateSession {
     $requestFile = Join-Path $brokerDir 'create-request.txt'
     $responseFile = Join-Path $brokerDir 'create-response.txt'
 
-    # ブローカー生存チェック
-    $brokerAlive = Test-BrokerAlive
-
-    # 不在ならタスクスケジューラ経由で起動を試みる
-    if (-not $brokerAlive) {
-        Write-Host 'Broker が起動していないため、起動を試みます...' -ForegroundColor Yellow
-        Start-ScheduledTask -TaskName 'ZellijSessionBroker' -ErrorAction SilentlyContinue
-        $deadline = [datetime]::UtcNow.AddSeconds(10)
-        while ([datetime]::UtcNow -lt $deadline) {
-            Start-Sleep -Milliseconds 500
-            if (Test-BrokerAlive) {
-                $brokerAlive = $true
-                break
-            }
-        }
-        if (-not $brokerAlive) {
-            Write-Host 'Broker を起動できませんでした。PC 側からセッションを作成してください。' -ForegroundColor Red
-            return $false
-        }
-        Write-Host 'Broker を起動しました。' -ForegroundColor Green
+    # ブローカー生存チェック → 不在なら自動起動
+    if (-not (Ensure-BrokerRunning)) {
+        Write-Host 'Broker を起動できませんでした。PC 側からセッションを作成してください。' -ForegroundColor Red
+        return $false
     }
 
     # 古いレスポンスを削除
@@ -1014,6 +1028,20 @@ function Invoke-ZellijEmergencyReset {
     }
 
     Write-Host '[launcher] zellij runtime を停止しました。処理を 1 回だけ再試行します。' -ForegroundColor Green
+
+    # emergency reset で zellij プロセスを全停止した後、ブローカーの生存を確認する。
+    # ブローカー自体は pwsh.exe なので直接の kill 対象にはならないが、
+    # runtime 破壊の影響でブローカーが不安定化している可能性がある。
+    if (-not (Test-BrokerAlive)) {
+        Write-Host '[launcher] Broker が停止しています。再起動を試みます...' -ForegroundColor Yellow
+        if (Ensure-BrokerRunning -WaitTimeoutMs 5000) {
+            Write-Host '[launcher] Broker を再起動しました。' -ForegroundColor Green
+        }
+        else {
+            Write-Host '[launcher] Broker を再起動できませんでした。SSH からのセッション作成に影響します。' -ForegroundColor Yellow
+        }
+    }
+
     return $true
 }
 
@@ -1816,6 +1844,18 @@ $defaultSession = $env:ZELLIJ_DEFAULT_SESSION
 $script:launcherDone = $false
 
 Start-LauncherStateBootstrap
+
+# ブローカー生存確認: SSH 共有セッションの前提条件。
+# 停止中なら自動起動を試み、失敗しても launcher の起動は止めない（PC 単体では不要なため）。
+if (-not (Test-BrokerAlive)) {
+    Write-Host '[launcher] Broker が停止しています。起動を試みます...' -ForegroundColor Yellow
+    if (Ensure-BrokerRunning -WaitTimeoutMs 5000) {
+        Write-Host '[launcher] Broker を起動しました。' -ForegroundColor Green
+    }
+    else {
+        Write-Host '[launcher] Broker を起動できませんでした。SSH からのセッション作成が制限されます。' -ForegroundColor Yellow
+    }
+}
 
 while (-not $script:launcherDone) {
     Write-Host ''
