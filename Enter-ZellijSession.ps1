@@ -262,8 +262,10 @@ function Read-LauncherState {
     }
 }
 
-# state を temp -> replace で保存する。
-# Windows 上で中途半端な JSON を残さないため、atomic write を強制する。
+# state を temp -> move で保存する。
+# Windows 上で中途半端な JSON を残さないため、temp file → Move-Item -Force で上書きする。
+# 同一ドライブの Move-Item -Force は rename 操作であり、十分 atomic。
+# [IO.File]::Replace() は PowerShell が $null を空文字列に変換するためパスエラーになる。
 function Write-LauncherStateAtomic {
     param(
         [Parameter(Mandatory)]
@@ -278,12 +280,7 @@ function Write-LauncherStateAtomic {
     $json = $State | ConvertTo-Json -Depth 8
     Set-Content -Path $tmpPath -Value $json -Encoding utf8
 
-    if (Test-Path $script:LauncherStatePath) {
-        [IO.File]::Replace($tmpPath, $script:LauncherStatePath, $null, $true)
-    }
-    else {
-        Move-Item -Path $tmpPath -Destination $script:LauncherStatePath
-    }
+    Move-Item -Path $tmpPath -Destination $script:LauncherStatePath -Force
 }
 
 # launcher state 更新用の排他ロックを取得する。
@@ -668,12 +665,80 @@ function Request-BrokerCreateSession {
 }
 
 # 対話 attach を担当する。
-# attach 自体は foreground 動作なのでタイムアウトで包まず、成功可否だけを呼び出し元へ返す。
+# attach 自体は foreground 動作なのでタイムアウトで包まず、
+# 事前に非対話 action で session 応答性だけ確認してから成功可否を返す。
+function Test-ZellijSessionResponsive {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name,
+        [int]$TimeoutMs = 3000
+    )
+
+    $invokeResult = Invoke-ZellijWithTimeout -Arguments @('--session', $Name, 'action', 'query-tab-names') -TimeoutMs $TimeoutMs
+    if ($null -eq $invokeResult) {
+        return [PSCustomObject]@{
+            Status      = 'timeout'
+            Output      = ''
+            ErrorOutput = ''
+            ExitCode    = $null
+        }
+    }
+
+    if ($invokeResult.ExitCode -ne 0) {
+        return [PSCustomObject]@{
+            Status      = 'error'
+            Output      = $invokeResult.Output
+            ErrorOutput = $invokeResult.ErrorOutput
+            ExitCode    = $invokeResult.ExitCode
+        }
+    }
+
+    return [PSCustomObject]@{
+        Status      = 'responsive'
+        Output      = $invokeResult.Output
+        ErrorOutput = $invokeResult.ErrorOutput
+        ExitCode    = $invokeResult.ExitCode
+    }
+}
+
 function Attach-ZellijSession {
     param(
         [Parameter(Mandatory)]
-        [string]$Name
+        [string]$Name,
+        [switch]$AllowEmergencyReset,
+        [scriptblock]$RetryScript,
+        [switch]$RecoveryAttempted
     )
+
+    $healthResult = Test-ZellijSessionResponsive -Name $Name
+    if ($healthResult.Status -eq 'timeout') {
+        if ($AllowEmergencyReset -and -not $RecoveryAttempted -and $RetryScript) {
+            $reason = ('"{0}" は runtime に見えますが、attach 前 health check がタイムアウトしました。' -f $Name)
+            if (Invoke-ZellijEmergencyReset -Reason $reason -Name $Name) {
+                return (& $RetryScript)
+            }
+        }
+
+        if ($AllowEmergencyReset -and $RecoveryAttempted) {
+            Write-Host ('[launcher] attach 異常: "{0}" は緊急復旧後も attach 前 health check がタイムアウトしました。' -f $Name) -ForegroundColor Red
+        }
+        else {
+            Write-Host ('[launcher] 警告: "{0}" は runtime に見えますが応答しません。attach を中止します。' -f $Name) -ForegroundColor Yellow
+            Write-Host '[launcher] [r] repair か zellij runtime cleanup を検討してください。' -ForegroundColor Yellow
+        }
+        return $false
+    }
+
+    if ($healthResult.Status -eq 'error') {
+        $details = (($healthResult.Output, $healthResult.ErrorOutput) -join ' ').Trim()
+        if ($details) {
+            Write-Host ('[launcher] 警告: "{0}" の attach 前 health check がエラーを返しました: {1}' -f $Name, $details) -ForegroundColor Yellow
+        }
+        else {
+            Write-Host ('[launcher] 警告: "{0}" の attach 前 health check がエラーを返しました。' -f $Name) -ForegroundColor Yellow
+        }
+        return $false
+    }
 
     & $script:ZellijPath attach $Name
     if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
@@ -855,7 +920,8 @@ function Start-ManagedCreateAndAttach {
         if (-not $stateResult.Succeeded) {
             Write-Host ('[launcher] 警告: セッション "{0}" は作成されましたが、state への記録に失敗しました。次回は foreign として表示されます。' -f $Name) -ForegroundColor Yellow
         }
-        return (Attach-ZellijSession -Name $Name)
+        $retryScript = { Start-ManagedCreateAndAttach -Name $Name -RecoveryAttempted }.GetNewClosure()
+        return (Attach-ZellijSession -Name $Name -AllowEmergencyReset -RecoveryAttempted:$RecoveryAttempted -RetryScript $retryScript)
     }
 
     if ($visibilityResult.Status -in @('mismatch','runtime-timeout')) {
@@ -912,6 +978,10 @@ function Open-DefaultSession {
 
     if ($runtimeResult.Status -in @('success','empty')) {
         if ($runtimeResult.Sessions -contains $Name) {
+            if ($managedRecord) {
+                $retryScript = { Start-ManagedCreateAndAttach -Name $Name -RecoveryAttempted }.GetNewClosure()
+                return (Attach-ZellijSession -Name $Name -AllowEmergencyReset -RetryScript $retryScript)
+            }
             return (Attach-ZellijSession -Name $Name)
         }
         return (Start-ManagedCreateAndAttach -Name $Name)
@@ -919,7 +989,8 @@ function Open-DefaultSession {
 
     if ($managedRecord) {
         Write-Host ('[launcher] 警告: runtime 状態が不明なため、managed の既定セッション "{0}" へ直接 attach を試みます。' -f $Name) -ForegroundColor Yellow
-        return (Attach-ZellijSession -Name $Name)
+        $retryScript = { Start-ManagedCreateAndAttach -Name $Name -RecoveryAttempted }.GetNewClosure()
+        return (Attach-ZellijSession -Name $Name -AllowEmergencyReset -RetryScript $retryScript)
     }
 
     Write-Host ('[launcher] 警告: runtime 状態が不明なため、既定セッション "{0}" へ直接 attach を試みます。' -f $Name) -ForegroundColor Yellow
@@ -1024,7 +1095,8 @@ function Restore-ManagedSessionAndAttach {
 
     $visibilityResult = Wait-ForRuntimeSessionVisibility -Name $Name
     if ($visibilityResult.Status -eq 'visible') {
-        return (Attach-ZellijSession -Name $Name)
+        $retryScript = { Restore-ManagedSessionAndAttach -Name $Name -RecoveryAttempted }.GetNewClosure()
+        return (Attach-ZellijSession -Name $Name -AllowEmergencyReset -RecoveryAttempted:$RecoveryAttempted -RetryScript $retryScript)
     }
     if ($visibilityResult.Status -in @('mismatch','runtime-timeout')) {
         if ($RecoveryAttempted) {
@@ -1077,7 +1149,8 @@ function Import-ForeignSessionAndAttach {
         Write-Host ('[launcher] 警告: "{0}" は state 登録なしで attach されます。' -f $Name) -ForegroundColor Yellow
     }
 
-    return (Attach-ZellijSession -Name $Name)
+    $retryScript = { Restore-ManagedSessionAndAttach -Name $Name -RecoveryAttempted }.GetNewClosure()
+    return (Attach-ZellijSession -Name $Name -AllowEmergencyReset -RetryScript $retryScript)
 }
 
 # managed-missing セッションの選択時に recreate/unmanage/cancel を処理する。
@@ -1194,12 +1267,16 @@ function Select-ExistingSession {
         }
 
         switch ($selectedEntry.Kind) {
-            'managed-present' { return (Attach-ZellijSession -Name $selectedEntry.Name) }
+            'managed-present' {
+                $retryScript = { Restore-ManagedSessionAndAttach -Name $selectedEntry.Name -RecoveryAttempted }.GetNewClosure()
+                return (Attach-ZellijSession -Name $selectedEntry.Name -AllowEmergencyReset -RetryScript $retryScript)
+            }
             'foreign' { return (Import-ForeignSessionAndAttach -Name $selectedEntry.Name) }
             'managed-missing' { return (Resolve-ManagedMissingSession -Name $selectedEntry.Name) }
             'managed-unknown' {
                 Write-Host ('[launcher] 警告: runtime 状態が不明なため、"{0}" へ直接 attach を試みます。' -f $selectedEntry.Name) -ForegroundColor Yellow
-                $attached = Attach-ZellijSession -Name $selectedEntry.Name
+                $retryScript = { Restore-ManagedSessionAndAttach -Name $selectedEntry.Name -RecoveryAttempted }.GetNewClosure()
+                $attached = Attach-ZellijSession -Name $selectedEntry.Name -AllowEmergencyReset -RetryScript $retryScript
                 if (-not $attached) {
                     Write-Host '[launcher] runtime 状態不明のまま attach に失敗しました。[r] repair を試してください。' -ForegroundColor Red
                 }

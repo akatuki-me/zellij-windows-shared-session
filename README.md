@@ -62,6 +62,7 @@ create 成功見えなのに runtime に対象 session が現れない場合や�
 
 - `[Enter] open default session`
   - default session を開きます。存在しなければ managed session として作成します。
+  - attach 前に短い health check を行い、見えている session が無応答なら確認付き emergency reset を提案します。
 - `[n] create new session`
   - `attach --create-background` または broker create で session を作成し、verify 後に managed state へ登録して attach します。
   - verify は即時 1 回 + 短い再試行で確認します。健全系の追加遅延は 0ms、最悪でも約 1.5 秒です。
@@ -71,6 +72,7 @@ create 成功見えなのに runtime に対象 session が現れない場合や�
   - `[managed]`, `[foreign]`, `[anomaly]`, `[managed / status unknown]` を表示します。
   - foreign は選択時に import 確認を出し、yes で managed state に取り込んでから attach します。
   - anomaly の managed-missing は `recreate / unmanage / cancel` を選べます。
+  - attach 前 health check が timeout した managed session は、確認付き emergency reset 経由で 1 回だけ再試行します。
 - `[d] delete sessions`
   - launcher state に登録された managed session だけを削除対象にします。
   - managed-missing は runtime を触らず、state からのみ削除できます。
