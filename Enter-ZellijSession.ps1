@@ -26,7 +26,7 @@ if ($env:ZELLIJ_BYPASS -eq '1') {
 
 # バイナリ存在チェック
 if (-not (Test-Path $script:ZellijPath)) {
-    Write-Host ('zellij was not found at {0}. Staying in plain PowerShell.' -f $script:ZellijPath) -ForegroundColor Yellow
+    Write-Host ('zellij が {0} に見つかりません。通常の PowerShell を継続します。' -f $script:ZellijPath) -ForegroundColor Yellow
     return
 }
 
@@ -38,11 +38,43 @@ if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
 if ($Host.Name -ne 'ConsoleHost') {
     # VS Code 統合ターミナル等では別ホスト名になり、ここでスキップされる。
     # 意図しないスキップの切り分け用に 1 行出力する（PoC 期間中）。
-    Write-Host ('[zellij launcher] skipped: Host={0}' -f $Host.Name) -ForegroundColor DarkYellow
+    Write-Host ('[zellij launcher] スキップしました: Host={0}' -f $Host.Name) -ForegroundColor DarkYellow
     return
 }
 
 # --- セッション操作関数 ---
+
+# 確認入力を正規化する。
+# 日本語 UI でも既存運用との互換を保つため、`はい` と `yes` の両方を肯定として扱う。
+function Test-ConfirmationInput {
+    param(
+        [AllowEmptyString()]
+        [string]$InputText
+    )
+
+    if ($null -eq $InputText) {
+        return $false
+    }
+
+    return ($InputText.Trim().ToLowerInvariant() -in @('yes','はい'))
+}
+
+# runtime 状態コードを UI 表示用の日本語へ寄せる。
+# timeout/error をそのまま出さず、利用者が状態を読みやすい説明へ変換する。
+function Get-RuntimeStatusLabel {
+    param(
+        [AllowEmptyString()]
+        [string]$Status
+    )
+
+    switch ($Status) {
+        'success' { return '正常' }
+        'empty'   { return 'セッションなし' }
+        'timeout' { return 'タイムアウト' }
+        'error'   { return 'エラー' }
+        default   { return $Status }
+    }
+}
 
 # zellij の複数行出力を配列へ正規化する。
 # list-sessions は改行区切り文字列を返すため、空行除去と trim をここへ集約する。
@@ -294,7 +326,7 @@ function Invoke-WithLauncherStateLock {
 
     $lockStream = Open-LauncherStateLock
     if ($null -eq $lockStream) {
-        Write-Host ('[launcher] Warning: state lock is busy. Skipping {0}.' -f $Operation) -ForegroundColor Yellow
+        Write-Host ('[launcher] 警告: state lock が使用中のため {0} をスキップします。' -f $Operation) -ForegroundColor Yellow
         return [PSCustomObject]@{
             Succeeded = $false
             Reason    = 'lock-timeout'
@@ -338,7 +370,7 @@ function Add-ManagedSessionRecord {
     return Invoke-WithLauncherStateLock -Operation ('record session "{0}"' -f $Name) -ScriptBlock {
         $stateInfo = Read-LauncherState
         if ($stateInfo.Status -eq 'malformed') {
-            Write-Host ('[launcher] State file is malformed: {0}' -f $stateInfo.Message) -ForegroundColor Red
+            Write-Host ('[launcher] state file が壊れています: {0}' -f $stateInfo.Message) -ForegroundColor Red
             return [PSCustomObject]@{
                 Succeeded = $false
                 Reason    = 'malformed'
@@ -376,7 +408,7 @@ function Remove-ManagedSessionRecord {
     return Invoke-WithLauncherStateLock -Operation ('remove session "{0}" from state' -f $Name) -ScriptBlock {
         $stateInfo = Read-LauncherState
         if ($stateInfo.Status -eq 'malformed') {
-            Write-Host ('[launcher] State file is malformed: {0}' -f $stateInfo.Message) -ForegroundColor Red
+            Write-Host ('[launcher] state file が壊れています: {0}' -f $stateInfo.Message) -ForegroundColor Red
             return [PSCustomObject]@{
                 Succeeded = $false
                 Reason    = 'malformed'
@@ -442,7 +474,7 @@ function Start-LauncherStateBootstrap {
     $stateInfo = Read-LauncherState
     if ($stateInfo.Status -ne 'missing') {
         if ($stateInfo.Status -eq 'malformed') {
-            Write-Host ('[launcher] State file is malformed: {0}' -f $stateInfo.Message) -ForegroundColor Red
+            Write-Host ('[launcher] state file が壊れています: {0}' -f $stateInfo.Message) -ForegroundColor Red
         }
         return
     }
@@ -456,20 +488,20 @@ function Start-LauncherStateBootstrap {
     }
 
     Write-Host ''
-    Write-Host 'Launcher state is not initialized yet.' -ForegroundColor Cyan
-    Write-Host 'Select existing runtime sessions to migrate into managed state.' -ForegroundColor Cyan
+    Write-Host 'launcher state はまだ初期化されていません。' -ForegroundColor Cyan
+    Write-Host '管理対象に取り込みたい既存セッションを選択してください。' -ForegroundColor Cyan
     for ($i = 0; $i -lt $runtimeResult.Sessions.Count; $i++) {
         Write-Host ('  {0}. {1}' -f ($i + 1), $runtimeResult.Sessions[$i])
     }
 
-    $selection = Read-Host 'Bootstrap which sessions? (numbers, names, all, blank to skip)'
+    $selection = Read-Host '初回取り込み対象 (番号 / 名前 / all / 空欄でスキップ)'
     if ([string]::IsNullOrWhiteSpace($selection)) {
         return
     }
 
     $selectedNames = @(Resolve-MultiSessionSelection -Names $runtimeResult.Sessions -Selection $selection)
     if ($selectedNames.Count -eq 0) {
-        Write-Host '[launcher] Bootstrap skipped: no valid sessions were selected.' -ForegroundColor Yellow
+        Write-Host '[launcher] 初回取り込みをスキップしました: 有効なセッションが選択されていません。' -ForegroundColor Yellow
         return
     }
 
@@ -483,7 +515,7 @@ function Start-LauncherStateBootstrap {
             }
         }
         if ($latestStateInfo.Status -eq 'malformed') {
-            Write-Host ('[launcher] State file is malformed: {0}' -f $latestStateInfo.Message) -ForegroundColor Red
+            Write-Host ('[launcher] state file が壊れています: {0}' -f $latestStateInfo.Message) -ForegroundColor Red
             return [PSCustomObject]@{
                 Succeeded = $false
                 Reason    = 'malformed'
@@ -509,11 +541,11 @@ function Start-LauncherStateBootstrap {
     }
 
     if (-not $bootstrapResult.Succeeded -and $bootstrapResult.Reason -eq 'lock-timeout') {
-        Write-Host '[launcher] Bootstrap skipped because another launcher is initializing state.' -ForegroundColor Yellow
+        Write-Host '[launcher] 別の launcher が state を初期化中のため、初回取り込みをスキップしました。' -ForegroundColor Yellow
         return
     }
     if ($bootstrapResult.Succeeded) {
-        Write-Host ('[launcher] Bootstrapped {0} session(s) into managed state.' -f $selectedNames.Count) -ForegroundColor Green
+        Write-Host ('[launcher] {0} 件のセッションを managed state に取り込みました。' -f $selectedNames.Count) -ForegroundColor Green
     }
 }
 
@@ -521,7 +553,7 @@ function Get-ZellijSessionNames {
     $runtimeResult = Get-RuntimeSessionNames
     if ($runtimeResult.Status -eq 'timeout') {
         # タイムアウト: 呼び出し元には空配列を返すが、ユーザーに警告を出す
-        Write-Host '[launcher] Warning: list-sessions did not respond within 5s. Session list may be incomplete.' -ForegroundColor Yellow
+        Write-Host '[launcher] 警告: list-sessions が 5 秒以内に応答しませんでした。セッション一覧が不完全な可能性があります。' -ForegroundColor Yellow
         return @()
     }
     if ($runtimeResult.Status -eq 'error') {
@@ -586,7 +618,7 @@ function Request-BrokerCreateSession {
 
     # 不在ならタスクスケジューラ経由で起動を試みる
     if (-not $brokerAlive) {
-        Write-Host 'Broker not running. Attempting to start...' -ForegroundColor Yellow
+        Write-Host 'Broker が起動していないため、起動を試みます...' -ForegroundColor Yellow
         Start-ScheduledTask -TaskName 'ZellijSessionBroker' -ErrorAction SilentlyContinue
         $deadline = [datetime]::UtcNow.AddSeconds(10)
         while ([datetime]::UtcNow -lt $deadline) {
@@ -597,10 +629,10 @@ function Request-BrokerCreateSession {
             }
         }
         if (-not $brokerAlive) {
-            Write-Host 'Broker could not be started. Create session from PC instead.' -ForegroundColor Red
+            Write-Host 'Broker を起動できませんでした。PC 側からセッションを作成してください。' -ForegroundColor Red
             return $false
         }
-        Write-Host 'Broker started.' -ForegroundColor Green
+        Write-Host 'Broker を起動しました。' -ForegroundColor Green
     }
 
     # 古いレスポンスを削除
@@ -617,7 +649,7 @@ function Request-BrokerCreateSession {
     }
 
     if (-not (Test-Path $responseFile)) {
-        Write-Host 'Broker did not respond within 10 seconds.' -ForegroundColor Red
+        Write-Host 'Broker が 10 秒以内に応答しませんでした。' -ForegroundColor Red
         return $false
     }
 
@@ -629,7 +661,7 @@ function Request-BrokerCreateSession {
         return $true
     }
     else {
-        Write-Host ('Broker error: {0}' -f $response) -ForegroundColor Red
+        Write-Host ('Broker エラー: {0}' -f $response) -ForegroundColor Red
         return $false
     }
 }
@@ -667,7 +699,7 @@ function Start-ZellijRuntimeCreate {
 
     $invokeResult = Invoke-ZellijWithTimeout -Arguments @('attach','--create-background',$Name) -TimeoutMs 10000
     if ($null -eq $invokeResult) {
-        Write-Host ('[launcher] Create timed out for "{0}".' -f $Name) -ForegroundColor Red
+        Write-Host ('[launcher] "{0}" の作成がタイムアウトしました。' -f $Name) -ForegroundColor Red
         return [PSCustomObject]@{
             Succeeded = $false
             Reason    = 'create-timeout'
@@ -676,10 +708,10 @@ function Start-ZellijRuntimeCreate {
     if ($invokeResult.ExitCode -ne 0) {
         $details = (($invokeResult.Output, $invokeResult.ErrorOutput) -join ' ').Trim()
         if ($details) {
-            Write-Host ('[launcher] Create failed for "{0}": {1}' -f $Name, $details) -ForegroundColor Red
+            Write-Host ('[launcher] "{0}" の作成に失敗しました: {1}' -f $Name, $details) -ForegroundColor Red
         }
         else {
-            Write-Host ('[launcher] Create failed for "{0}" with exit code {1}.' -f $Name, $invokeResult.ExitCode) -ForegroundColor Red
+            Write-Host ('[launcher] "{0}" の作成に失敗しました。終了コード: {1}' -f $Name, $invokeResult.ExitCode) -ForegroundColor Red
         }
         return [PSCustomObject]@{
             Succeeded = $false
@@ -712,17 +744,17 @@ function Start-ManagedCreateAndAttach {
     if ($verifyResult.Status -eq 'success' -and $verifyResult.Sessions -contains $Name) {
         $stateResult = Add-ManagedSessionRecord -Name $Name -Origin 'created' -CreatedVia $createdVia
         if (-not $stateResult.Succeeded) {
-            Write-Host ('[launcher] Warning: session "{0}" was created, but state recording failed. It will appear as foreign next time.' -f $Name) -ForegroundColor Yellow
+            Write-Host ('[launcher] 警告: セッション "{0}" は作成されましたが、state への記録に失敗しました。次回は foreign として表示されます。' -f $Name) -ForegroundColor Yellow
         }
         return (Attach-ZellijSession -Name $Name)
     }
 
     if ($verifyResult.Status -in @('timeout','error')) {
-        Write-Host ('[launcher] Warning: runtime verification for "{0}" is unavailable. Attaching without state registration.' -f $Name) -ForegroundColor Yellow
+        Write-Host ('[launcher] 警告: "{0}" の runtime 検証ができません。state 登録なしで attach を試みます。' -f $Name) -ForegroundColor Yellow
         return (Attach-ZellijSession -Name $Name)
     }
 
-    Write-Host ('[launcher] Create anomaly: "{0}" was requested, but runtime did not report that session.' -f $Name) -ForegroundColor Red
+    Write-Host ('[launcher] 作成異常: "{0}" を作成したはずですが、runtime から見つかりませんでした。' -f $Name) -ForegroundColor Red
     return $false
 }
 
@@ -741,7 +773,7 @@ function Open-DefaultSession {
         $managedRecord = Get-ManagedSessionRecord -State $stateInfo.State -Name $Name
     }
     elseif ($stateInfo.Status -eq 'malformed') {
-        Write-Host ('[launcher] State file is malformed: {0}' -f $stateInfo.Message) -ForegroundColor Red
+        Write-Host ('[launcher] state file が壊れています: {0}' -f $stateInfo.Message) -ForegroundColor Red
     }
 
     if ($runtimeResult.Status -in @('success','empty')) {
@@ -752,15 +784,15 @@ function Open-DefaultSession {
     }
 
     if ($managedRecord) {
-        Write-Host ('[launcher] Warning: runtime status is unknown. Trying to attach managed default session "{0}" directly.' -f $Name) -ForegroundColor Yellow
+        Write-Host ('[launcher] 警告: runtime 状態が不明なため、managed の既定セッション "{0}" へ直接 attach を試みます。' -f $Name) -ForegroundColor Yellow
         return (Attach-ZellijSession -Name $Name)
     }
 
-    Write-Host ('[launcher] Warning: runtime status is unknown. Trying to attach default session "{0}" directly.' -f $Name) -ForegroundColor Yellow
+    Write-Host ('[launcher] 警告: runtime 状態が不明なため、既定セッション "{0}" へ直接 attach を試みます。' -f $Name) -ForegroundColor Yellow
     if (Attach-ZellijSession -Name $Name) {
         return $true
     }
-    Write-Host '[launcher] Default session could not be attached while runtime status is unknown.' -ForegroundColor Red
+    Write-Host '[launcher] runtime 状態が不明なため、既定セッションへ attach できませんでした。' -ForegroundColor Red
     return $false
 }
 
@@ -819,7 +851,7 @@ function Invoke-ZellijControlCommand {
 
     $invokeResult = Invoke-ZellijWithTimeout -Arguments $Arguments -TimeoutMs $TimeoutMs
     if ($null -eq $invokeResult) {
-        Write-Host ('[launcher] {0} timed out.' -f $Description) -ForegroundColor Yellow
+        Write-Host ('[launcher] {0} がタイムアウトしました。' -f $Description) -ForegroundColor Yellow
         return [PSCustomObject]@{
             Succeeded = $false
             Reason    = 'timeout'
@@ -828,7 +860,7 @@ function Invoke-ZellijControlCommand {
     if ($invokeResult.ExitCode -ne 0) {
         $details = (($invokeResult.Output, $invokeResult.ErrorOutput) -join ' ').Trim()
         if ($details) {
-            Write-Host ('[launcher] {0} returned an error: {1}' -f $Description, $details) -ForegroundColor Yellow
+            Write-Host ('[launcher] {0} がエラーを返しました: {1}' -f $Description, $details) -ForegroundColor Yellow
         }
         return [PSCustomObject]@{
             Succeeded = $false
@@ -860,11 +892,11 @@ function Restore-ManagedSessionAndAttach {
         return (Attach-ZellijSession -Name $Name)
     }
     if ($verifyResult.Status -in @('timeout','error')) {
-        Write-Host ('[launcher] Warning: runtime verification for recreated session "{0}" is unavailable. Trying direct attach.' -f $Name) -ForegroundColor Yellow
+        Write-Host ('[launcher] 警告: 再作成した "{0}" の runtime 検証ができません。直接 attach を試みます。' -f $Name) -ForegroundColor Yellow
         return (Attach-ZellijSession -Name $Name)
     }
 
-    Write-Host ('[launcher] Recreate anomaly: runtime did not report "{0}" after recreate.' -f $Name) -ForegroundColor Red
+    Write-Host ('[launcher] 再作成異常: "{0}" を再作成しましたが、runtime から見つかりませんでした。' -f $Name) -ForegroundColor Red
     return $false
 }
 
@@ -876,14 +908,14 @@ function Import-ForeignSessionAndAttach {
         [string]$Name
     )
 
-    $confirm = Read-Host ('Import "{0}" into launcher state and attach? (yes to confirm)' -f $Name)
-    if ($confirm -ne 'yes') {
+    $confirm = Read-Host ('"{0}" を launcher state に取り込んで attach しますか？ (はい / yes で確定)' -f $Name)
+    if (-not (Test-ConfirmationInput -InputText $confirm)) {
         return $false
     }
 
     $stateResult = Add-ManagedSessionRecord -Name $Name -Origin 'imported' -CreatedVia 'import'
     if (-not $stateResult.Succeeded) {
-        Write-Host ('[launcher] Warning: "{0}" will be attached without state registration.' -f $Name) -ForegroundColor Yellow
+        Write-Host ('[launcher] 警告: "{0}" は state 登録なしで attach されます。' -f $Name) -ForegroundColor Yellow
     }
 
     return (Attach-ZellijSession -Name $Name)
@@ -899,11 +931,11 @@ function Resolve-ManagedMissingSession {
 
     while ($true) {
         Write-Host ''
-        Write-Host ('Managed session "{0}" is missing from runtime.' -f $Name) -ForegroundColor Yellow
-        Write-Host '  [r] recreate runtime session'
-        Write-Host '  [u] unmanage from launcher state'
-        Write-Host '  [Enter] cancel'
-        $choice = Read-Host 'Selection'
+        Write-Host ('managed セッション "{0}" が runtime から見つかりません。' -f $Name) -ForegroundColor Yellow
+        Write-Host '  [r] runtime セッションを再作成'
+        Write-Host '  [u] launcher state から管理解除'
+        Write-Host '  [Enter] キャンセル'
+        $choice = Read-Host '選択'
 
         if ([string]::IsNullOrWhiteSpace($choice)) {
             return $false
@@ -912,17 +944,17 @@ function Resolve-ManagedMissingSession {
         switch ($choice.Trim().ToLowerInvariant()) {
             'r' { return (Restore-ManagedSessionAndAttach -Name $Name) }
             'u' {
-                $confirm = Read-Host ('Remove "{0}" from launcher state only? (yes to confirm)' -f $Name)
-                if ($confirm -ne 'yes') {
+                $confirm = Read-Host ('"{0}" を launcher state からのみ削除しますか？ (はい / yes で確定)' -f $Name)
+                if (-not (Test-ConfirmationInput -InputText $confirm)) {
                     return $false
                 }
                 $stateResult = Remove-ManagedSessionRecord -Name $Name
                 if ($stateResult.Succeeded) {
-                    Write-Host ('[launcher] "{0}" was removed from launcher state.' -f $Name) -ForegroundColor Green
+                    Write-Host ('[launcher] "{0}" を launcher state から削除しました。' -f $Name) -ForegroundColor Green
                 }
                 return $false
             }
-            default { Write-Host 'Unknown selection.' -ForegroundColor Yellow }
+            default { Write-Host '不明な選択です。' -ForegroundColor Yellow }
         }
     }
 }
@@ -933,55 +965,55 @@ function Select-ExistingSession {
     while ($true) {
         $inventory = Get-SessionInventory
         if ($inventory.StateInfo.Status -eq 'malformed') {
-            Write-Host ('[launcher] State file is malformed: {0}' -f $inventory.StateInfo.Message) -ForegroundColor Red
+            Write-Host ('[launcher] state file が壊れています: {0}' -f $inventory.StateInfo.Message) -ForegroundColor Red
         }
 
         Write-Host ''
-        Write-Host 'Existing sessions:' -ForegroundColor Cyan
+        Write-Host '既存セッション:' -ForegroundColor Cyan
 
         $entries = [System.Collections.Generic.List[PSCustomObject]]::new()
         if ($inventory.Runtime.Status -in @('success','empty')) {
             if ($inventory.ManagedPresent.Count -gt 0) {
-                Write-Host 'Managed:' -ForegroundColor Green
+                Write-Host '管理対象:' -ForegroundColor Green
                 foreach ($record in $inventory.ManagedPresent) {
                     $entries.Add([PSCustomObject]@{ Name = $record.name; Kind = 'managed-present' })
-                    Write-Host ('  {0}. [managed] {1}' -f $entries.Count, $record.name)
+                    Write-Host ('  {0}. [管理] {1}' -f $entries.Count, $record.name)
                 }
             }
 
             if ($inventory.ForeignSessions.Count -gt 0) {
-                Write-Host 'Foreign:' -ForegroundColor DarkYellow
+                Write-Host '未管理:' -ForegroundColor DarkYellow
                 foreach ($name in $inventory.ForeignSessions) {
                     $entries.Add([PSCustomObject]@{ Name = $name; Kind = 'foreign' })
-                    Write-Host ('  {0}. [foreign] {1}' -f $entries.Count, $name)
+                    Write-Host ('  {0}. [外部] {1}' -f $entries.Count, $name)
                 }
             }
 
             if ($inventory.ManagedMissing.Count -gt 0) {
-                Write-Host 'Anomalies:' -ForegroundColor Yellow
+                Write-Host '異常:' -ForegroundColor Yellow
                 foreach ($record in $inventory.ManagedMissing) {
                     $entries.Add([PSCustomObject]@{ Name = $record.name; Kind = 'managed-missing' })
-                    Write-Host ('  {0}. [anomaly] {1} (managed missing)' -f $entries.Count, $record.name)
+                    Write-Host ('  {0}. [異常] {1} (管理対象だが runtime になし)' -f $entries.Count, $record.name)
                 }
             }
         }
         else {
-            Write-Host ('[launcher] Warning: runtime sessions could not be verified ({0}).' -f $inventory.Runtime.Status) -ForegroundColor Yellow
+            Write-Host ('[launcher] 警告: runtime セッションを確認できませんでした ({0})。' -f (Get-RuntimeStatusLabel -Status $inventory.Runtime.Status)) -ForegroundColor Yellow
             if ($inventory.ManagedUnknown.Count -gt 0) {
                 foreach ($record in $inventory.ManagedUnknown) {
                     $entries.Add([PSCustomObject]@{ Name = $record.name; Kind = 'managed-unknown' })
-                    Write-Host ('  {0}. [managed / status unknown] {1}' -f $entries.Count, $record.name)
+                    Write-Host ('  {0}. [管理 / 状態不明] {1}' -f $entries.Count, $record.name)
                 }
             }
-            Write-Host '  Foreign runtime sessions are unavailable until runtime recovers.' -ForegroundColor DarkYellow
+            Write-Host '  runtime が復旧するまで、外部セッションは一覧表示できません。' -ForegroundColor DarkYellow
         }
 
         if ($entries.Count -eq 0) {
-            Write-Host 'No selectable sessions were found.' -ForegroundColor Yellow
+            Write-Host '選択可能なセッションが見つかりません。' -ForegroundColor Yellow
             return $false
         }
 
-        $selection = Read-Host 'Select session number or name (blank to cancel)'
+        $selection = Read-Host 'セッション番号または名前を選択 (空欄でキャンセル)'
         if ([string]::IsNullOrWhiteSpace($selection)) {
             return $false
         }
@@ -998,7 +1030,7 @@ function Select-ExistingSession {
         }
 
         if (-not $selectedEntry) {
-            Write-Host 'Invalid session selection.' -ForegroundColor Yellow
+            Write-Host '無効なセッション選択です。' -ForegroundColor Yellow
             continue
         }
 
@@ -1007,10 +1039,10 @@ function Select-ExistingSession {
             'foreign' { return (Import-ForeignSessionAndAttach -Name $selectedEntry.Name) }
             'managed-missing' { return (Resolve-ManagedMissingSession -Name $selectedEntry.Name) }
             'managed-unknown' {
-                Write-Host ('[launcher] Warning: runtime status is unknown. Trying to attach "{0}" directly.' -f $selectedEntry.Name) -ForegroundColor Yellow
+                Write-Host ('[launcher] 警告: runtime 状態が不明なため、"{0}" へ直接 attach を試みます。' -f $selectedEntry.Name) -ForegroundColor Yellow
                 $attached = Attach-ZellijSession -Name $selectedEntry.Name
                 if (-not $attached) {
-                    Write-Host '[launcher] Attach failed while runtime status was unknown. Try [r] repair.' -ForegroundColor Red
+                    Write-Host '[launcher] runtime 状態不明のまま attach に失敗しました。[r] repair を試してください。' -ForegroundColor Red
                 }
                 return $attached
             }
@@ -1032,22 +1064,22 @@ function Remove-OneManagedSession {
 
     if ($Status -eq 'missing') {
         if (-not $SkipPrompt) {
-            $confirm = Read-Host ('Session "{0}" is missing from runtime. Remove it from launcher state only? (yes to confirm)' -f $Name)
-            if ($confirm -ne 'yes') {
+            $confirm = Read-Host ('セッション "{0}" は runtime に存在しません。launcher state からのみ削除しますか？ (はい / yes で確定)' -f $Name)
+            if (-not (Test-ConfirmationInput -InputText $confirm)) {
                 return $false
             }
         }
         $stateResult = Remove-ManagedSessionRecord -Name $Name
         if ($stateResult.Succeeded) {
-            Write-Host ('[launcher] Removed "{0}" from launcher state.' -f $Name) -ForegroundColor Green
+            Write-Host ('[launcher] "{0}" を launcher state から削除しました。' -f $Name) -ForegroundColor Green
             return $true
         }
         return $false
     }
 
     if (-not $SkipPrompt) {
-        $confirm = Read-Host ('Delete managed session "{0}" from runtime and launcher state? (yes to confirm)' -f $Name)
-        if ($confirm -ne 'yes') {
+        $confirm = Read-Host ('managed セッション "{0}" を runtime と launcher state から削除しますか？ (はい / yes で確定)' -f $Name)
+        if (-not (Test-ConfirmationInput -InputText $confirm)) {
             return $false
         }
     }
@@ -1057,17 +1089,17 @@ function Remove-OneManagedSession {
 
     $verifyResult = Get-RuntimeSessionNames
     if ($verifyResult.Status -notin @('success','empty')) {
-        Write-Host ('[launcher] Warning: delete verification for "{0}" is unavailable. Launcher state was not changed.' -f $Name) -ForegroundColor Yellow
+        Write-Host ('[launcher] 警告: "{0}" の削除検証ができません。launcher state は変更していません。' -f $Name) -ForegroundColor Yellow
         return $false
     }
     if ($verifyResult.Sessions -contains $Name) {
-        Write-Host ('[launcher] "{0}" is still present in runtime. Launcher state was not changed.' -f $Name) -ForegroundColor Yellow
+        Write-Host ('[launcher] "{0}" はまだ runtime に残っています。launcher state は変更していません。' -f $Name) -ForegroundColor Yellow
         return $false
     }
 
     $stateResult = Remove-ManagedSessionRecord -Name $Name
     if ($stateResult.Succeeded) {
-        Write-Host ('[launcher] Deleted "{0}" from runtime and launcher state.' -f $Name) -ForegroundColor Green
+        Write-Host ('[launcher] "{0}" を runtime と launcher state から削除しました。' -f $Name) -ForegroundColor Green
         return $true
     }
     return $false
@@ -1079,36 +1111,36 @@ function Remove-ZellijSessions {
     while ($true) {
         $inventory = Get-SessionInventory
         if ($inventory.StateInfo.Status -eq 'malformed') {
-            Write-Host ('[launcher] State file is malformed: {0}' -f $inventory.StateInfo.Message) -ForegroundColor Red
+            Write-Host ('[launcher] state file が壊れています: {0}' -f $inventory.StateInfo.Message) -ForegroundColor Red
             return
         }
         if ($inventory.Runtime.Status -notin @('success','empty')) {
-            Write-Host ('[launcher] Delete is unavailable because runtime status is {0}.' -f $inventory.Runtime.Status) -ForegroundColor Yellow
+            Write-Host ('[launcher] runtime 状態が {0} のため、削除メニューは利用できません。' -f (Get-RuntimeStatusLabel -Status $inventory.Runtime.Status)) -ForegroundColor Yellow
             return
         }
 
         $entries = [System.Collections.Generic.List[PSCustomObject]]::new()
         Write-Host ''
-        Write-Host 'Managed sessions:' -ForegroundColor Cyan
+        Write-Host '管理対象セッション:' -ForegroundColor Cyan
 
         foreach ($record in $inventory.ManagedPresent) {
             $entries.Add([PSCustomObject]@{ Name = $record.name; Status = 'present' })
-            Write-Host ('  {0}. [present] {1}' -f $entries.Count, $record.name)
+            Write-Host ('  {0}. [存在] {1}' -f $entries.Count, $record.name)
         }
         foreach ($record in $inventory.ManagedMissing) {
             $entries.Add([PSCustomObject]@{ Name = $record.name; Status = 'missing' })
-            Write-Host ('  {0}. [missing] {1}' -f $entries.Count, $record.name)
+            Write-Host ('  {0}. [不在] {1}' -f $entries.Count, $record.name)
         }
 
         if ($entries.Count -eq 0) {
-            Write-Host 'No managed sessions to delete.' -ForegroundColor Yellow
+            Write-Host '削除対象の managed セッションはありません。' -ForegroundColor Yellow
             return
         }
 
         $deleteAllIndex = $entries.Count + 1
-        Write-Host ('  {0}. [Delete ALL managed]' -f $deleteAllIndex) -ForegroundColor Red
+        Write-Host ('  {0}. [管理対象をすべて削除]' -f $deleteAllIndex) -ForegroundColor Red
 
-        $selection = Read-Host 'Delete which? (number, name, or blank to cancel)'
+        $selection = Read-Host '削除対象を選択 (番号 / 名前 / 空欄でキャンセル)'
         if ([string]::IsNullOrWhiteSpace($selection)) {
             return
         }
@@ -1117,8 +1149,8 @@ function Remove-ZellijSessions {
         $index = 0
         if ([int]::TryParse($selection, [ref]$index)) {
             if ($index -eq $deleteAllIndex) {
-                $confirm = Read-Host 'Delete ALL managed sessions? (yes to confirm)'
-                if ($confirm -ne 'yes') {
+                $confirm = Read-Host 'managed セッションをすべて削除しますか？ (はい / yes で確定)'
+                if (-not (Test-ConfirmationInput -InputText $confirm)) {
                     return
                 }
                 foreach ($entry in $entries) {
@@ -1135,7 +1167,7 @@ function Remove-ZellijSessions {
         }
 
         if (-not $selectedEntry) {
-            Write-Host 'Invalid selection.' -ForegroundColor Yellow
+            Write-Host '無効な選択です。' -ForegroundColor Yellow
             continue
         }
 
@@ -1146,33 +1178,33 @@ function Remove-ZellijSessions {
 
 function New-SessionName {
     while ($true) {
-        $name = Read-Host 'New session name (letters, numbers, dot, underscore, hyphen)'
+        $name = Read-Host '新しいセッション名 (英数字 / . / _ / -)'
         if ([string]::IsNullOrWhiteSpace($name)) {
-            Write-Host 'Session name is required.' -ForegroundColor Yellow
+            Write-Host 'セッション名は必須です。' -ForegroundColor Yellow
             continue
         }
 
         if ($name -notmatch '^[A-Za-z0-9._-]+$') {
-            Write-Host 'Only letters, numbers, dot, underscore, and hyphen are allowed.' -ForegroundColor Yellow
+            Write-Host '使用できるのは英数字、ドット、アンダースコア、ハイフンのみです。' -ForegroundColor Yellow
             continue
         }
 
         $runtimeResult = Get-RuntimeSessionNames
         if ($runtimeResult.Status -in @('success','empty') -and $runtimeResult.Sessions -contains $name) {
-            Write-Host ('Session "{0}" already exists. Choose Existing instead.' -f $name) -ForegroundColor Yellow
+            Write-Host ('セッション "{0}" は既に存在します。[e] 既存セッションを使ってください。' -f $name) -ForegroundColor Yellow
             continue
         }
 
         $stateInfo = Read-LauncherState
         if ($stateInfo.Status -eq 'ok' -and (Get-ManagedSessionRecord -State $stateInfo.State -Name $name)) {
-            Write-Host ('Session "{0}" is already managed by the launcher.' -f $name) -ForegroundColor Yellow
+            Write-Host ('セッション "{0}" は既に launcher の管理対象です。' -f $name) -ForegroundColor Yellow
             continue
         }
         if ($stateInfo.Status -eq 'malformed') {
-            Write-Host ('[launcher] State file is malformed: {0}' -f $stateInfo.Message) -ForegroundColor Red
+            Write-Host ('[launcher] state file が壊れています: {0}' -f $stateInfo.Message) -ForegroundColor Red
         }
         if ($runtimeResult.Status -in @('timeout','error')) {
-            Write-Host ('[launcher] Warning: runtime session list is unavailable. Duplicate runtime names cannot be verified for "{0}".' -f $name) -ForegroundColor Yellow
+            Write-Host ('[launcher] 警告: runtime セッション一覧を確認できないため、"{0}" の重複を検証できません。' -f $name) -ForegroundColor Yellow
         }
 
         return $name
@@ -1188,31 +1220,31 @@ function Repair-ZellijZombies {
 
     try {
         Write-Host ''
-        Write-Host '--- zellij repair: diagnosing... ---' -ForegroundColor Cyan
+        Write-Host '--- zellij repair: 診断中 ---' -ForegroundColor Cyan
 
         $contractDir = Join-Path $env:ZELLIJ_SOCKET_DIR 'contract_version_1'
         $inventory = Get-SessionInventory
         if ($inventory.StateInfo.Status -eq 'malformed') {
-            Write-Host ('[repair] State file is malformed: {0}' -f $inventory.StateInfo.Message) -ForegroundColor Red
+            Write-Host ('[repair] state file が壊れています: {0}' -f $inventory.StateInfo.Message) -ForegroundColor Red
         }
 
         if ($inventory.Runtime.Status -in @('success','empty')) {
             foreach ($record in $inventory.ManagedMissing) {
-                Write-Host ('  MANAGED-MISSING  {0}' -f $record.name) -ForegroundColor Yellow
+                Write-Host ('  管理対象だが runtime にない  {0}' -f $record.name) -ForegroundColor Yellow
             }
             foreach ($name in $inventory.ForeignSessions) {
-                Write-Host ('  FOREIGN         {0}' -f $name) -ForegroundColor DarkYellow
+                Write-Host ('  外部セッション             {0}' -f $name) -ForegroundColor DarkYellow
             }
         }
         elseif ($inventory.ManagedUnknown.Count -gt 0) {
-            Write-Host ('[repair] Runtime session list is unavailable ({0}); managed runtime status is unknown.' -f $inventory.Runtime.Status) -ForegroundColor Yellow
+            Write-Host ('[repair] runtime セッション一覧を確認できません ({0})。managed セッションの状態も不明です。' -f (Get-RuntimeStatusLabel -Status $inventory.Runtime.Status)) -ForegroundColor Yellow
         }
 
         # --- list-sessions の扱いを success/empty/timeout/error で分ける ---
         $listUnknown = $inventory.Runtime.Status -in @('timeout','error')
         $healthySessions = if ($inventory.Runtime.Status -eq 'success') { @($inventory.Runtime.Sessions) } else { @() }
         if ($listUnknown) {
-            Write-Host ('[repair] Warning: runtime session list is unavailable ({0}).' -f $inventory.Runtime.Status) -ForegroundColor Yellow
+            Write-Host ('[repair] 警告: runtime セッション一覧を確認できません ({0})。' -f (Get-RuntimeStatusLabel -Status $inventory.Runtime.Status)) -ForegroundColor Yellow
         }
 
         # kill 候補と表示専用を分けて収集
@@ -1263,7 +1295,7 @@ function Repair-ZellijZombies {
             }
             elseif ($healthySessions -contains $sessionName) {
                 # 健全なセッション → OK
-                Write-Host ('  OK       {0} (PID {1})' -f $sessionName, $serverPid) -ForegroundColor Green
+                Write-Host ('  正常      {0} (PID {1})' -f $sessionName, $serverPid) -ForegroundColor Green
             }
             else {
                 # list-sessions に出ないが zellij プロセスは稼働中 → ZOMBIE 候補
@@ -1303,7 +1335,7 @@ function Repair-ZellijZombies {
 
                 if ($cimFailed) {
                     # CIM 不可: サーバー/クライアント判別不能 → UNINSPECTED（表示のみ、kill 対象外）
-                    Write-Host ('  UNINSPECTED  PID {0}  started {1}  (cmdline unavailable)' -f $p.Id, $p.StartTime) -ForegroundColor DarkYellow
+                    Write-Host ('  判定不能  PID {0}  開始 {1}  (cmdline unavailable)' -f $p.Id, $p.StartTime) -ForegroundColor DarkYellow
                 }
                 elseif ($cmdLine -and $cmdLine -match '--server') {
                     # サーバープロセスだがメタデータなし → ORPHAN
@@ -1321,39 +1353,39 @@ function Repair-ZellijZombies {
 
         # --- 結果サマリ ---
         if ($staleCount -gt 0) {
-            Write-Host ('[repair] {0} stale metadata file(s) removed.' -f $staleCount) -ForegroundColor DarkGray
+            Write-Host ('[repair] stale metadata を {0} 件削除しました。' -f $staleCount) -ForegroundColor DarkGray
         }
 
         if ($killTargets.Count -eq 0) {
-            Write-Host '[repair] No zombie/orphan servers detected.' -ForegroundColor Green
+            Write-Host '[repair] zombie / orphan server は検出されませんでした。' -ForegroundColor Green
             return
         }
 
         # kill 候補の一覧表示
         Write-Host ''
-        Write-Host 'Kill candidates:' -ForegroundColor Red
+        Write-Host '停止候補:' -ForegroundColor Red
         foreach ($t in $killTargets) {
             $color = switch ($t.Label) {
                 'ZOMBIE'  { 'Red' }
                 'ORPHAN'  { 'Red' }
                 'UNKNOWN' { 'Yellow' }
             }
-            Write-Host ('  {0,-10} session={1}  PID={2}  started={3}' -f $t.Label, $t.Session, $t.PID, $t.Started) -ForegroundColor $color
+            Write-Host ('  {0,-10} session={1}  PID={2}  開始={3}' -f $t.Label, $t.Session, $t.PID, $t.Started) -ForegroundColor $color
         }
 
-        $confirm = Read-Host 'Kill these? (yes to confirm)'
-        if ($confirm -ne 'yes') {
-            Write-Host '[repair] Cancelled.' -ForegroundColor Yellow
+        $confirm = Read-Host 'これらを停止しますか？ (はい / yes で確定)'
+        if (-not (Test-ConfirmationInput -InputText $confirm)) {
+            Write-Host '[repair] キャンセルしました。' -ForegroundColor Yellow
             return
         }
 
         foreach ($t in $killTargets) {
             try {
                 Stop-Process -Id $t.PID -Force -ErrorAction Stop
-                Write-Host ('  Killed PID {0} ({1})' -f $t.PID, $t.Label) -ForegroundColor Green
+                Write-Host ('  PID {0} を停止しました ({1})' -f $t.PID, $t.Label) -ForegroundColor Green
             }
             catch {
-                Write-Host ('  Failed to kill PID {0}: {1}' -f $t.PID, $_) -ForegroundColor Red
+                Write-Host ('  PID {0} の停止に失敗しました: {1}' -f $t.PID, $_) -ForegroundColor Red
             }
             # メタデータファイルがあれば削除
             if ($t.Source -eq 'metadata') {
@@ -1361,10 +1393,10 @@ function Repair-ZellijZombies {
                 Remove-Item $metaPath -Force -ErrorAction SilentlyContinue
             }
         }
-        Write-Host '[repair] Done.' -ForegroundColor Green
+        Write-Host '[repair] 完了しました。' -ForegroundColor Green
     }
     catch {
-        Write-Host ('[repair] Error: {0}' -f $_) -ForegroundColor Red
+        Write-Host ('[repair] エラー: {0}' -f $_) -ForegroundColor Red
     }
 }
 
@@ -1382,15 +1414,15 @@ Start-LauncherStateBootstrap
 
 while (-not $script:launcherDone) {
     Write-Host ''
-    Write-Host ('zellij launcher (default session: {0})' -f $defaultSession) -ForegroundColor Cyan
-    Write-Host '  [Enter] open default session'
-    Write-Host '  [e]     choose existing session'
-    Write-Host '  [n]     create new session'
-    Write-Host '  [d]     delete sessions'
-    Write-Host '  [r]     repair (diagnose/kill zombie servers)'
-    Write-Host '  [b]     bypass to plain PowerShell'
+    Write-Host ('zellij launcher (既定セッション: {0})' -f $defaultSession) -ForegroundColor Cyan
+    Write-Host '  [Enter] 既定セッションを開く'
+    Write-Host '  [e]     既存セッションを選ぶ'
+    Write-Host '  [n]     新しいセッションを作成'
+    Write-Host '  [d]     セッションを削除'
+    Write-Host '  [r]     repair (zombie / orphan server を診断・停止)'
+    Write-Host '  [b]     通常の PowerShell に入る'
 
-    $choice = Read-Host 'Selection'
+    $choice = Read-Host '選択'
     if ([string]::IsNullOrWhiteSpace($choice)) {
         $ok = Open-DefaultSession -Name $defaultSession
         if ($ok -ne $false) { $script:launcherDone = $true }
@@ -1414,6 +1446,6 @@ while (-not $script:launcherDone) {
         $script:launcherDone = $true
     }
     else {
-        Write-Host 'Unknown selection.' -ForegroundColor Yellow
+        Write-Host '不明な選択です。' -ForegroundColor Yellow
     }
 }
