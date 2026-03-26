@@ -176,6 +176,52 @@ function Invoke-BrokerCreate {
     }
 }
 
+# セッションを削除する。kill-session + delete-session --force + list による verify。
+# verify まで成功した場合のみ OK を返す（fail-closed）。
+function Invoke-BrokerDelete {
+    param([string]$Name)
+
+    if (-not $Name -or $Name -notmatch '^[A-Za-z0-9._-]+$') {
+        return 'ERROR:Invalid session name'
+    }
+
+    Write-Host "[broker] Deleting session: $Name" -ForegroundColor Cyan
+
+    # kill-session（非存在でも exit 0 を返す場合がある）
+    Invoke-BrokerZellijCommand -Arguments @('kill-session',$Name) -TimeoutMs 10000 | Out-Null
+
+    # delete-session --force
+    $deleteResult = Invoke-BrokerZellijCommand -Arguments @('delete-session',$Name,'--force') -TimeoutMs 10000
+    if ($null -eq $deleteResult) {
+        Write-Host "[broker] Delete timed out for '$Name'" -ForegroundColor Red
+        return 'ERROR:delete timed out'
+    }
+
+    # post-delete verify: list-sessions で対象が消えたか確認
+    $verifyResult = Invoke-BrokerZellijCommand -Arguments @('list-sessions','--short','--no-formatting') -TimeoutMs 5000
+    if ($null -eq $verifyResult) {
+        Write-Host "[broker] Delete verify timed out for '$Name'" -ForegroundColor Red
+        return 'ERROR:delete verify timed out'
+    }
+    if ($verifyResult.ExitCode -ne 0) {
+        # exit code non-zero でも "No active zellij sessions" なら空一覧 = 削除成功
+        $text = (($verifyResult.Output, $verifyResult.ErrorOutput) -join ' ').Trim()
+        if ($text -notmatch 'No active zellij sessions') {
+            return ('ERROR:delete verify failed (exit {0})' -f $verifyResult.ExitCode)
+        }
+    }
+    else {
+        $remaining = @($verifyResult.Output -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($remaining -contains $Name) {
+            Write-Host "[broker] Delete verify failed: '$Name' still in runtime" -ForegroundColor Red
+            return 'ERROR:delete verify failed, session still exists'
+        }
+    }
+
+    Write-Host "[broker] Session '$Name' deleted." -ForegroundColor Green
+    return ('OK:delete:{0}' -f $Name)
+}
+
 # 自己修復ループ（circuit breaker: 60 秒以内に 5 回クラッシュで終了）
 $maxCrashes = 5
 $crashWindow = [TimeSpan]::FromSeconds(60)
@@ -194,7 +240,7 @@ try {
                     # コマンド解析: "command arg" 形式。コマンドなしはセッション名（後方互換）
                     $command = ''
                     $arg = ''
-                    if ($rawRequest -match '^(list|create)\s*(.*)$') {
+                    if ($rawRequest -match '^(list|create|delete)\s*(.*)$') {
                         $command = $Matches[1]
                         $arg = $Matches[2].Trim()
                     }
@@ -207,6 +253,7 @@ try {
                     $response = switch ($command) {
                         'list'   { Invoke-BrokerList }
                         'create' { Invoke-BrokerCreate -Name $arg }
+                        'delete' { Invoke-BrokerDelete -Name $arg }
                         default  { 'ERROR:Unknown command' }
                     }
 

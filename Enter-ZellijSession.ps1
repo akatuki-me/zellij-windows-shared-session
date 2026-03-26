@@ -17,14 +17,8 @@ $script:LauncherStateLockPath = Join-Path $env:ZELLIJ_SOCKET_DIR 'launcher_state
 # 既存タブで `zj` を再実行した場合は古い定義が残る可能性がある。
 $script:LauncherBuildId = 'watchdog-v1'
 
-# attach のハンドシェイクフェーズを監視する猶予時間（ミリ秒）。
-# この期間内に zellij の TUI が確立しなければハング判定の候補になる。
-$script:AttachWatchdogTimeoutMs = 15000
+# (AttachWatchdogTimeoutMs は probe 方式廃止に伴い削除。v1 互換のため空行を残す)
 
-# watchdog の probe 区間（2秒）で attach プロセスが消費すべき最小 CPU 時間（ミリ秒）。
-# TUI が確立済みならレンダリング・入力処理で継続的に CPU を使うが、
-# ハンドシェイクでブロック中のプロセスはデルタ ≈ 0 になる。
-$script:AttachWatchdogCpuThresholdMs = 50
 
 # --- ガード条件 ---
 
@@ -777,6 +771,34 @@ function Request-BrokerCreateSession {
     return $true
 }
 
+# SSH 経由でセッションを削除する場合、ブローカー経由でデスクトップ権限で実行する。
+# broker 側で kill-session + delete-session --force + verify を行い、
+# OK は verify 成功（対象消失）時のみ返る（fail-closed）。
+function Request-BrokerDeleteSession {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    $result = Send-BrokerRequest -Command ('delete {0}' -f $Name)
+
+    if ($result.Status -eq 'broker-unavailable') {
+        Write-Host 'Broker を起動できませんでした。PC 側からセッションを削除してください。' -ForegroundColor Red
+        return $false
+    }
+    if ($result.Status -eq 'timeout') {
+        Write-Host 'Broker が 10 秒以内に応答しませんでした。' -ForegroundColor Red
+        return $false
+    }
+    if ($result.Status -ne 'ok') {
+        Write-Host ('Broker 経由の削除に失敗しました: {0}' -f $result.Response) -ForegroundColor Red
+        return $false
+    }
+
+    # Response = "delete:<name>"
+    return $true
+}
+
 # 対話 attach を担当する。
 # attach 自体は foreground 動作なのでタイムアウトで包まず、
 # 事前に非対話 action で session 応答性だけ確認してから成功可否を返す。
@@ -814,193 +836,34 @@ function Test-ZellijSessionResponsive {
     }
 }
 
-# foreground attach をタイムアウト付き watchdog で実行する。
-# ConPTY を保持したまま attach を開始し、ハンドシェイクが完了しなければ自動で中断する。
-#
-# 判定ロジック:
-#   1. Start-Process -NoNewWindow -PassThru で zellij attach を起動（ConPTY 継承、PID 取得可）
-#   2. WaitForExit($HandshakeTimeoutMs) でハンドシェイクフェーズを待つ
-#   3. タイムアウト後、2秒間の CPU 変化量（デルタ）を計測:
-#      - デルタが閾値未満 → ソケット read でブロック中と判断し kill（半死状態）
-#      - デルタが閾値以上 → TUI 確立済みとみなし、以後は無制限で WaitForExit()
-#
-# 制約:
-#   - ユーザーが zellij に接続して HandshakeTimeoutMs 以内に detach した場合は
-#     正常終了として扱われる（CPU チェックに進まない）
-#   - CPU デルタ閾値はヒューリスティクスであり、極端に低負荷な環境では誤判定の可能性がある
+# foreground attach を実行する。
+# probe 方式は廃止（健全サーバーでも Start-Process -NoNewWindow がハングするため判別不能）。
+# ハング時は Ctrl+C → メニュー → [r] repair で対処する。
+# 注: 関数名は互換維持。後続コミットで Invoke-ZellijAttach へ rename 可。
 function Invoke-ZellijAttachWithWatchdog {
     param(
         [Parameter(Mandatory)]
-        [string]$Name,
-        [int]$HandshakeTimeoutMs = $script:AttachWatchdogTimeoutMs,
-        [int]$CpuThresholdMs = $script:AttachWatchdogCpuThresholdMs
+        [string]$Name
     )
 
-    # Start-Process -NoNewWindow: 現在のコンソールハンドルを継承して子プロセスを起動。
-    # -PassThru: Process オブジェクトを返すため PID と CPU 計測が可能。
-    # stdin/stdout/stderr をリダイレクトしないため ConPTY が保持される。
-    $proc = $null
-    try {
-        $proc = Start-Process -FilePath $script:ZellijPath `
-            -ArgumentList @('attach', $Name) `
-            -NoNewWindow -PassThru
-    }
-    catch {
-        return [PSCustomObject]@{
-            Status   = 'start-failed'
-            ExitCode = $null
-            Message  = $_.Exception.Message
-        }
-    }
-
-    if (-not $proc) {
-        return [PSCustomObject]@{
-            Status   = 'start-failed'
-            ExitCode = $null
-            Message  = 'Start-Process が Process オブジェクトを返しませんでした。'
-        }
-    }
-
-    # Phase 1: ハンドシェイク猶予期間
-    # この間 PowerShell スレッドは WaitForExit でブロックされ stdin を読まないため、
-    # zellij が排他的にコンソール入力を受け取れる。
-    $exited = $proc.WaitForExit($HandshakeTimeoutMs)
-
-    if ($exited) {
-        # ハンドシェイク期間内にプロセスが終了（正常 detach、エラー、いずれも）
-        return [PSCustomObject]@{
-            Status   = 'completed'
-            ExitCode = $proc.ExitCode
-            Message  = ''
-        }
-    }
-
-    # Phase 2: タイムアウト — プロセスがまだ生存している
-    # CPU 総量ではなく短区間の CPU 変化量（デルタ）で判定する。
-    # 理由: プロセス起動時の初期ロード（DLL 読み込み等）で CPU 総量が閾値を超えるが、
-    #        ハングしたプロセスはその後 CPU を消費しない。
-    #        TUI が確立済みならレンダリング・入力処理で継続的に CPU を使う。
-    $cpuBefore = 0
-    $cpuAfter = 0
-    $probeMs = 2000
-    try {
-        $proc.Refresh()
-        $cpuBefore = $proc.TotalProcessorTime.TotalMilliseconds
-        Start-Sleep -Milliseconds $probeMs
-        # probe 中にプロセスが終了した場合は正常扱い
-        if ($proc.HasExited) {
-            return [PSCustomObject]@{
-                Status   = 'completed'
-                ExitCode = $proc.ExitCode
-                Message  = ''
-            }
-        }
-        $proc.Refresh()
-        $cpuAfter = $proc.TotalProcessorTime.TotalMilliseconds
-    }
-    catch {
-        # TotalProcessorTime が取得できない場合は安全側に倒して kill しない
-        $cpuAfter = [int]::MaxValue
-        $cpuBefore = 0
-    }
-
-    $cpuDelta = $cpuAfter - $cpuBefore
-
-    if ($cpuDelta -ge $CpuThresholdMs) {
-        # probe 区間で CPU を消費している → TUI 確立済みとみなし、以後は無制限で待機
-        $proc.WaitForExit()
-        return [PSCustomObject]@{
-            Status   = 'completed'
-            ExitCode = $proc.ExitCode
-            Message  = ''
-        }
-    }
-
-    # probe 区間の CPU デルタが閾値未満 → ハンドシェイクでブロック中（半死状態）と判定
-    try {
-        $proc.Kill()
-        [void]$proc.WaitForExit(3000)
-    }
-    catch {
-        # kill 失敗は無視（プロセスが既に終了した可能性）
-    }
-
+    & $script:ZellijPath attach $Name
     return [PSCustomObject]@{
-        Status   = 'attach-timeout'
-        ExitCode = $null
-        Message  = ('attach プロセス (PID {0}) は {1}+{2}s 後に CPU デルタ {3:F0}ms（閾値 {4}ms 未満）のため強制停止しました。' -f $proc.Id, [int]($HandshakeTimeoutMs / 1000), [int]($probeMs / 1000), $cpuDelta, $CpuThresholdMs)
+        Status   = 'completed'
+        ExitCode = $LASTEXITCODE
+        Message  = ''
     }
 }
 
+# セッションに attach する。
+# probe・health check は廃止。直接 & zellij attach を実行する。
+# ハング時は Ctrl+C → メニュー → [r] repair で対処。
 function Attach-ZellijSession {
     param(
         [Parameter(Mandatory)]
-        [string]$Name,
-        [switch]$AllowEmergencyReset,
-        [scriptblock]$RetryScript,
-        [switch]$RecoveryAttempted
+        [string]$Name
     )
 
-    $healthResult = Test-ZellijSessionResponsive -Name $Name
-    if ($healthResult.Status -eq 'timeout') {
-        if ($AllowEmergencyReset -and -not $RecoveryAttempted -and $RetryScript) {
-            $reason = ('"{0}" は runtime に見えますが、attach 前 health check がタイムアウトしました。' -f $Name)
-            if (Invoke-ZellijEmergencyReset -Reason $reason -Name $Name) {
-                return (& $RetryScript)
-            }
-        }
-
-        if ($AllowEmergencyReset -and $RecoveryAttempted) {
-            Write-Host ('[launcher] attach 異常: "{0}" は緊急復旧後も attach 前 health check がタイムアウトしました。' -f $Name) -ForegroundColor Red
-        }
-        else {
-            Write-Host ('[launcher] 警告: "{0}" は runtime に見えますが応答しません。attach を中止します。' -f $Name) -ForegroundColor Yellow
-            Write-Host '[launcher] [r] repair か zellij runtime cleanup を検討してください。' -ForegroundColor Yellow
-        }
-        return $false
-    }
-
-    if ($healthResult.Status -eq 'error') {
-        $details = (($healthResult.Output, $healthResult.ErrorOutput) -join ' ').Trim()
-        if ($details) {
-            Write-Host ('[launcher] 警告: "{0}" の attach 前 health check がエラーを返しました: {1}' -f $Name, $details) -ForegroundColor Yellow
-        }
-        else {
-            Write-Host ('[launcher] 警告: "{0}" の attach 前 health check がエラーを返しました。' -f $Name) -ForegroundColor Yellow
-        }
-        return $false
-    }
-
-    # attach を watchdog 付きで実行。
-    # health check（action query-tab-names）が通過しても、attach プロトコル自体が
-    # ハングする半死状態が zellij v0.44.0 Windows で観測されている。
-    # watchdog はハンドシェイクフェーズを CPU 消費量で監視し、ブロック検出時に自動中断する。
     $watchdogResult = Invoke-ZellijAttachWithWatchdog -Name $Name
-
-    if ($watchdogResult.Status -eq 'attach-timeout') {
-        # health check は通過したが attach プロトコルがハング — 半死状態
-        Write-Host ('[launcher] {0}' -f $watchdogResult.Message) -ForegroundColor DarkYellow
-        if ($AllowEmergencyReset -and -not $RecoveryAttempted -and $RetryScript) {
-            $reason = ('"{0}" は health check に応答しましたが、attach が確立できませんでした（半死状態の可能性）。' -f $Name)
-            if (Invoke-ZellijEmergencyReset -Reason $reason -Name $Name) {
-                return (& $RetryScript)
-            }
-        }
-
-        if ($AllowEmergencyReset -and $RecoveryAttempted) {
-            Write-Host ('[launcher] attach 異常: "{0}" は緊急復旧後も attach を確立できませんでした。' -f $Name) -ForegroundColor Red
-        }
-        else {
-            Write-Host ('[launcher] 警告: "{0}" への attach がタイムアウトしました。' -f $Name) -ForegroundColor Yellow
-            Write-Host '[launcher] [r] repair か zellij runtime cleanup を検討してください。' -ForegroundColor Yellow
-        }
-        return $false
-    }
-
-    if ($watchdogResult.Status -eq 'start-failed') {
-        Write-Host ('[launcher] attach 起動失敗: {0}' -f $watchdogResult.Message) -ForegroundColor Red
-        return $false
-    }
 
     # Status='completed': 正常終了（detach/セッション終了）またはエラー
     if ($watchdogResult.ExitCode -and $watchdogResult.ExitCode -ne 0) {
@@ -1196,8 +1059,7 @@ function Start-ManagedCreateAndAttach {
         if (-not $stateResult.Succeeded) {
             Write-Host ('[launcher] 警告: セッション "{0}" は作成されましたが、state への記録に失敗しました。次回は foreign として表示されます。' -f $Name) -ForegroundColor Yellow
         }
-        $retryScript = { Start-ManagedCreateAndAttach -Name $Name -RecoveryAttempted }.GetNewClosure()
-        return (Attach-ZellijSession -Name $Name -AllowEmergencyReset -RecoveryAttempted:$RecoveryAttempted -RetryScript $retryScript)
+        return (Attach-ZellijSession -Name $Name)
     }
 
     if ($visibilityResult.Status -in @('mismatch','runtime-timeout')) {
@@ -1254,10 +1116,6 @@ function Open-DefaultSession {
 
     if ($runtimeResult.Status -in @('success','empty')) {
         if ($runtimeResult.Sessions -contains $Name) {
-            if ($managedRecord) {
-                $retryScript = { Start-ManagedCreateAndAttach -Name $Name -RecoveryAttempted }.GetNewClosure()
-                return (Attach-ZellijSession -Name $Name -AllowEmergencyReset -RetryScript $retryScript)
-            }
             return (Attach-ZellijSession -Name $Name)
         }
         return (Start-ManagedCreateAndAttach -Name $Name)
@@ -1265,8 +1123,7 @@ function Open-DefaultSession {
 
     if ($managedRecord) {
         Write-Host ('[launcher] 警告: runtime 状態が不明なため、managed の既定セッション "{0}" へ直接 attach を試みます。' -f $Name) -ForegroundColor Yellow
-        $retryScript = { Start-ManagedCreateAndAttach -Name $Name -RecoveryAttempted }.GetNewClosure()
-        return (Attach-ZellijSession -Name $Name -AllowEmergencyReset -RetryScript $retryScript)
+        return (Attach-ZellijSession -Name $Name)
     }
 
     Write-Host ('[launcher] 警告: runtime 状態が不明なため、既定セッション "{0}" へ直接 attach を試みます。' -f $Name) -ForegroundColor Yellow
@@ -1371,8 +1228,7 @@ function Restore-ManagedSessionAndAttach {
 
     $visibilityResult = Wait-ForRuntimeSessionVisibility -Name $Name
     if ($visibilityResult.Status -eq 'visible') {
-        $retryScript = { Restore-ManagedSessionAndAttach -Name $Name -RecoveryAttempted }.GetNewClosure()
-        return (Attach-ZellijSession -Name $Name -AllowEmergencyReset -RecoveryAttempted:$RecoveryAttempted -RetryScript $retryScript)
+        return (Attach-ZellijSession -Name $Name)
     }
     if ($visibilityResult.Status -in @('mismatch','runtime-timeout')) {
         if ($RecoveryAttempted) {
@@ -1425,8 +1281,7 @@ function Import-ForeignSessionAndAttach {
         Write-Host ('[launcher] 警告: "{0}" は state 登録なしで attach されます。' -f $Name) -ForegroundColor Yellow
     }
 
-    $retryScript = { Restore-ManagedSessionAndAttach -Name $Name -RecoveryAttempted }.GetNewClosure()
-    return (Attach-ZellijSession -Name $Name -AllowEmergencyReset -RetryScript $retryScript)
+    return (Attach-ZellijSession -Name $Name)
 }
 
 # managed-missing セッションの選択時に recreate/unmanage/cancel を処理する。
@@ -1544,15 +1399,13 @@ function Select-ExistingSession {
 
         switch ($selectedEntry.Kind) {
             'managed-present' {
-                $retryScript = { Restore-ManagedSessionAndAttach -Name $selectedEntry.Name -RecoveryAttempted }.GetNewClosure()
-                return (Attach-ZellijSession -Name $selectedEntry.Name -AllowEmergencyReset -RetryScript $retryScript)
+                return (Attach-ZellijSession -Name $selectedEntry.Name)
             }
             'foreign' { return (Import-ForeignSessionAndAttach -Name $selectedEntry.Name) }
             'managed-missing' { return (Resolve-ManagedMissingSession -Name $selectedEntry.Name) }
             'managed-unknown' {
                 Write-Host ('[launcher] 警告: runtime 状態が不明なため、"{0}" へ直接 attach を試みます。' -f $selectedEntry.Name) -ForegroundColor Yellow
-                $retryScript = { Restore-ManagedSessionAndAttach -Name $selectedEntry.Name -RecoveryAttempted }.GetNewClosure()
-                $attached = Attach-ZellijSession -Name $selectedEntry.Name -AllowEmergencyReset -RetryScript $retryScript
+                $attached = Attach-ZellijSession -Name $selectedEntry.Name
                 if (-not $attached) {
                     Write-Host '[launcher] runtime 状態不明のまま attach に失敗しました。[r] repair を試してください。' -ForegroundColor Red
                 }
@@ -1596,9 +1449,20 @@ function Remove-OneManagedSession {
         }
     }
 
-    Invoke-ZellijControlCommand -Arguments @('kill-session',$Name) -Description ('kill-session {0}' -f $Name) | Out-Null
-    Invoke-ZellijControlCommand -Arguments @('delete-session',$Name,'--force') -Description ('delete-session {0}' -f $Name) | Out-Null
+    # SSH 接続時は broker 経由で削除する（named pipe パス分岐の回避）。
+    # broker 側で kill + delete + verify を実行し、OK は verify 成功時のみ。
+    # launcher 側でも Get-RuntimeSessionNames による二段 verify を行う。
+    if ($env:SSH_CONNECTION) {
+        if (-not (Request-BrokerDeleteSession -Name $Name)) {
+            return $false
+        }
+    }
+    else {
+        Invoke-ZellijControlCommand -Arguments @('kill-session',$Name) -Description ('kill-session {0}' -f $Name) | Out-Null
+        Invoke-ZellijControlCommand -Arguments @('delete-session',$Name,'--force') -Description ('delete-session {0}' -f $Name) | Out-Null
+    }
 
+    # 二段 verify: SSH でも PC でも同じ確認フローで state 更新の可否を判定する。
     $verifyResult = Get-RuntimeSessionNames
     if ($verifyResult.Status -notin @('success','empty')) {
         Write-Host ('[launcher] 警告: "{0}" の削除検証ができません。launcher state は変更していません。' -f $Name) -ForegroundColor Yellow

@@ -23,7 +23,7 @@ PC (Windows Terminal) と iPhone (Termius/SSH) から同じ PowerShell セッシ
 |----------|------|
 | `Install-ZellijSharedSession.ps1` | 初回導入と更新用です。必要なスクリプト配置、`config.kdl` 配置、`Profile.ps1` 更新、broker タスク登録をまとめて行います。 |
 | `Enter-ZellijSession.ps1` | PC と SSH の両方から使う共通ランチャーです。managed state を正本に持ち、`existing` / `new` / `delete` / `repair` / `bypass` の入口になります。 |
-| `Start-ZellijBroker.ps1` | デスクトップ側で常駐する broker 本体です。SSH からの `new` 要求を受けて、PC 側から attach 可能な形でセッションを作ります。 |
+| `Start-ZellijBroker.ps1` | デスクトップ側で常駐する broker 本体です。SSH からの `list` / `create` / `delete` 要求を受けて、デスクトップ権限で zellij 操作を仲介します。 |
 | `Register-ZellijBrokerTask.ps1` | broker を Windows ログオン時に自動起動するスケジュールタスクを登録または解除します。 |
 | `config.kdl` | Zellij の動作設定です。locked モード、mouse mode、detach 動作などを定義します。 |
 
@@ -62,7 +62,7 @@ create 成功見えなのに runtime に対象 session が現れない場合や�
 
 - `[Enter] open default session`
   - default session を開きます。存在しなければ managed session として作成します。
-  - attach 前に短い health check を行い、見えている session が無応答なら確認付き emergency reset を提案します。
+  - attach がハングした場合は `Ctrl+C` でメニューに戻り、`[r]` repair で対処します。
 - `[n] create new session`
   - `attach --create-background` または broker create で session を作成し、verify 後に managed state へ登録して attach します。
   - verify は即時 1 回 + 短い再試行で確認します。健全系の追加遅延は 0ms、最悪でも約 1.5 秒です。
@@ -72,10 +72,10 @@ create 成功見えなのに runtime に対象 session が現れない場合や�
   - `[managed]`, `[foreign]`, `[anomaly]`, `[managed / status unknown]` を表示します。
   - foreign は選択時に import 確認を出し、yes で managed state に取り込んでから attach します。
   - anomaly の managed-missing は `recreate / unmanage / cancel` を選べます。
-  - attach 前 health check が timeout した managed session は、確認付き emergency reset 経由で 1 回だけ再試行します。
 - `[d] delete sessions`
   - launcher state に登録された managed session だけを削除対象にします。
   - managed-missing は runtime を触らず、state からのみ削除できます。
+  - SSH 接続時は broker 経由でデスクトップ権限の `kill-session` + `delete-session` を実行します。
 - `[r] repair`
   - stale metadata を自動削除し、`ZOMBIE / ORPHAN / UNKNOWN` を yes 確認後だけ kill します。
   - `UNINSPECTED` は表示のみで kill 対象外です。
@@ -183,9 +183,30 @@ Zellij は `ZELLIJ` / `ZELLIJ_SESSION_NAME` という独自の環境変数を使
 
 ## なぜ Broker が必要か
 
-Windows の named pipe ACL は、ログオンセッションの種類（対話 / SSH / サービス）で異なります。SSH から作成したセッションの pipe にデスクトップからアクセスできません（同じユーザーでも）。
+Zellij は named pipe のパスを `GetTempPath()` から構築しますが、Windows の `GetTempPath()` はログオンセッション種別（対話 / SSH）で異なるパス形式（8.3 短縮名 vs 長い名前）を返す場合があります（[zellij#4870](https://github.com/zellij-org/zellij/issues/4870)）。`ZELLIJ_SOCKET_DIR` 環境変数で回避していますが、broker は追加の安全策として、SSH からのリクエストをデスクトップ権限で仲介します。
 
-ブローカーはデスクトップセッションで常駐し、SSH からのリクエストを受けてデスクトップ権限でセッションを作成します。これにより PC と iPhone の双方向 attach が可能になります。
+### Broker プロトコル
+
+リクエスト（`broker/create-request.txt` に 1 行）:
+
+| コマンド | 説明 |
+|----------|------|
+| `list` | `list-sessions` 結果を返す |
+| `create <name>` | セッション作成（既存なら exists として OK） |
+| `delete <name>` | `kill-session` + `delete-session --force` + verify |
+
+レスポンス（`broker/create-response.txt`）:
+
+| 形式 | 意味 |
+|------|------|
+| `OK:list:<csv>` | セッション一覧（カンマ区切り） |
+| `OK:create:<name>` / `OK:exists:<name>` | 作成成功 / 既存 |
+| `OK:delete:<name>` | 削除成功（verify で対象消失を確認済み） |
+| `ERROR:<message>` | 失敗 |
+
+**不変条件**: `OK:delete:<name>` は `list-sessions` で対象名が消えた場合にのみ返されます。
+
+**同時リクエストの制約**: 現在の IPC は単一ファイルペアのため、複数 SSH セッションから同時にリクエストすると後発が先発を上書きします。日常運用では問題になりにくいですが、厳密な排他制御が必要な場合は request-id 方式への拡張を検討してください。
 
 ## 既知の制約
 
