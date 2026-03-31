@@ -1,0 +1,222 @@
+# --- 自動生成ファイル。手書き編集禁止。---
+# 正本は各ファイル先頭メタ情報。本ファイルは参照トリガー用途。
+schema: "pipeline-index/v0.1"
+generated_at: "2026-03-30T21:30:00+09:00"
+ttl_hours: 24
+
+summary:
+  inbox: 6
+  doc_lake: 6
+  doc_wh: 7
+  doc_mart: 11
+
+objects:
+  - key: "requirements_prompt_zellij"
+    batch_id: "batch_20260330__zellij_terminal_sync_research_bundle"
+    inbox: "requirements_prompt_zellij.txt"
+    lake: "requirements_prompt_zellij.md"
+    lake_op: "op_20260330_190945__zellij_context_ingest_research_bundle"
+    phase_2_5: true
+    extract_map: true
+    wh:
+      - "wh_entity__windows_shared_terminal_acceptance.md"
+
+  - key: "core_requirements_feasible_but_sync_target_is_terminal_session"
+    batch_id: "batch_20260330__zellij_terminal_sync_research_bundle"
+    inbox: "core_requirements_feasible_but_sync_target_is_terminal_session.txt"
+    lake: "core_requirements_feasible_but_sync_target_is_terminal_session.md"
+    lake_op: "op_20260330_190945__zellij_context_ingest_research_bundle"
+    phase_2_5: true
+    extract_map: true
+    wh:
+      - "wh_entity__windows_shared_terminal_acceptance.md"
+      - "wh_decision__tailscale_open_ssh_connectivity.md"
+      - "wh_decision__direct_symmetric_control_plane.md"
+
+  - key: "deep_research_report_01"
+    batch_id: "batch_20260330__zellij_terminal_sync_research_bundle"
+    inbox: "deep_research_report_01.md"
+    lake: "deep_research_report_01.md"
+    lake_op: "op_20260330_190945__zellij_context_ingest_research_bundle"
+    phase_2_5: true
+    extract_map: true
+    wh:
+      - "wh_decision__adopt_zellij_over_psmux.md"
+      - "wh_entity__zellij_windows_session_observations.md"
+      - "wh_decision__tailscale_open_ssh_connectivity.md"
+
+  - key: "windows_native_only_is_insufficient_helper_required"
+    batch_id: "batch_20260330__zellij_terminal_sync_research_bundle"
+    inbox: "windows_native_only_is_insufficient_helper_required.txt"
+    lake: "windows_native_only_is_insufficient_helper_required.md"
+    lake_op: "op_20260330_190945__zellij_context_ingest_research_bundle"
+    phase_2_5: true
+    extract_map: true
+    wh:
+      - "wh_entity__windows_shared_terminal_acceptance.md"
+      - "wh_decision__direct_symmetric_control_plane.md"
+      - "wh_decision__tailscale_open_ssh_connectivity.md"
+
+  - key: "windows_iphone_terminal_sync_environment_design"
+    batch_id: "batch_20260330__zellij_terminal_sync_research_bundle"
+    inbox: "windows_iphone_terminal_sync_environment_design.md"
+    lake: "windows_iphone_terminal_sync_environment_design.md"
+    lake_op: "op_20260330_190945__zellij_context_ingest_research_bundle"
+    phase_2_5: true
+    extract_map: true
+    wh:
+      - "wh_entity__windows_shared_terminal_acceptance.md"
+      - "wh_decision__adopt_zellij_over_psmux.md"
+      - "wh_decision__direct_symmetric_control_plane.md"
+      - "wh_decision__tailscale_open_ssh_connectivity.md"
+
+  - key: "windows_native_terminal_session_persistence_remote_sync_research_report"
+    batch_id: "batch_20260330__zellij_terminal_sync_research_bundle"
+    inbox: "windows_native_terminal_session_persistence_remote_sync_research_report.md"
+    lake: "windows_native_terminal_session_persistence_remote_sync_research_report.md"
+    lake_op: "op_20260330_190945__zellij_context_ingest_research_bundle"
+    phase_2_5: true
+    extract_map: true
+    wh:
+      - "wh_entity__windows_shared_terminal_acceptance.md"
+      - "wh_decision__tailscale_open_ssh_connectivity.md"
+      - "wh_decision__direct_symmetric_control_plane.md"
+
+wh_objects:
+  - path: "wh_entity__windows_shared_terminal_acceptance.md"
+    kind: "entity"
+    canonical_name: "Windows共有ターミナル受入条件"
+    op_id: "op_20260330_204500__zellij_context_build_wh_from_lake_mart"
+    source_lakes:
+      - "requirements_prompt_zellij.md"
+      - "windows_native_only_is_insufficient_helper_required.md"
+      - "windows_native_terminal_session_persistence_remote_sync_research_report.md"
+      - "windows_iphone_terminal_sync_environment_design.md"
+
+  - path: "wh_entity__zellij_windows_session_observations.md"
+    kind: "entity"
+    canonical_name: "Zellij Windows セッション観測"
+    op_id: "op_20260330_204500__zellij_context_build_wh_from_lake_mart"
+    source_lakes:
+      - "deep_research_report_01.md"
+      - "windows_iphone_terminal_sync_environment_design.md"
+      - "core_requirements_feasible_but_sync_target_is_terminal_session.md"
+
+  - path: "wh_decision__adopt_zellij_over_psmux.md"
+    kind: "decision"
+    canonical_name: "Zellij採用 / psmux棄却"
+    op_id: "op_20260330_204500__zellij_context_build_wh_from_lake_mart"
+    source_lakes:
+      - "deep_research_report_01.md"
+      - "windows_native_terminal_session_persistence_remote_sync_research_report.md"
+      - "windows_native_only_is_insufficient_helper_required.md"
+      - "core_requirements_feasible_but_sync_target_is_terminal_session.md"
+
+  - path: "wh_decision__direct_symmetric_control_plane.md"
+    kind: "decision"
+    canonical_name: "Direct-symmetric control plane"
+    op_id: "op_20260330_204500__zellij_context_build_wh_from_lake_mart"
+    source_lakes:
+      - "windows_native_only_is_insufficient_helper_required.md"
+      - "windows_iphone_terminal_sync_environment_design.md"
+      - "windows_native_terminal_session_persistence_remote_sync_research_report.md"
+
+  - path: "wh_decision__runtime_authoritative_inventory.md"
+    kind: "decision"
+    canonical_name: "Runtime authoritative inventory"
+    op_id: "op_20260330_204500__zellij_context_build_wh_from_lake_mart"
+    source_lakes:
+      - "requirements_prompt_zellij.md"
+      - "windows_iphone_terminal_sync_environment_design.md"
+
+  - path: "wh_decision__ssh_disconnect_recovery_policy.md"
+    kind: "decision"
+    canonical_name: "SSH切断後のセッション継続・復帰方針"
+    op_id: "op_20260330_204500__zellij_context_build_wh_from_lake_mart"
+    source_lakes:
+      - "requirements_prompt_zellij.md"
+      - "deep_research_report_01.md"
+      - "windows_iphone_terminal_sync_environment_design.md"
+
+  - path: "wh_decision__tailscale_open_ssh_connectivity.md"
+    kind: "decision"
+    canonical_name: "Tailscale + OpenSSH 接続方針"
+    op_id: "op_20260330_204500__zellij_context_build_wh_from_lake_mart"
+    source_lakes:
+      - "windows_native_terminal_session_persistence_remote_sync_research_report.md"
+      - "windows_native_only_is_insufficient_helper_required.md"
+      - "windows_iphone_terminal_sync_environment_design.md"
+      - "deep_research_report_01.md"
+
+mart_objects:
+  - path: "article/20260324__zellij_windows_shared_terminal_from_phone.md"
+    type: "article"
+    traceability: "weak"
+    ref_wh: []
+    op_id: null
+
+  - path: "session/20260324__zellij_repo_publish_prep_alignment.md"
+    type: "session"
+    traceability: "weak"
+    ref_wh: []
+    op_id: "op_20260324_220941__zellij_repo_publish_prep_alignment"
+
+  - path: "session/20260324__zellij_windows_native_shared_session_poc.md"
+    type: "session"
+    traceability: "weak"
+    ref_wh: []
+    op_id: "op_20260324_160000__zellij_windows_native_shared_session_poc"
+
+  - path: "session/20260325__zellij_launcher_attach_hang_recovery_handoff.md"
+    type: "session"
+    traceability: "weak"
+    ref_wh: []
+    op_id: "op_20260325_224500__zellij_launcher_attach_hang_context_recovery"
+
+  - path: "session/20260325__zellij_shared_session_analysis__ClaudeCode.md"
+    type: "session"
+    traceability: "weak"
+    ref_wh: []
+    op_id: "op_20260326__zellij_shared_session_analysis_claudecode"
+
+  - path: "session/20260325__zellij_shared_session_analysis__CursorComposer.md"
+    type: "session"
+    traceability: "weak"
+    ref_wh: []
+    op_id: "op_20260325__zellij_shared_session_plan_impl"
+
+  - path: "session/20260326__zellij_final_plan_review__iridescent_axis.md"
+    type: "review"
+    traceability: "weak"
+    ref_wh: []
+    op_id: null
+
+  - path: "session/20260326__zellij_req_code_map__CursorComposer.md"
+    type: "session"
+    traceability: "weak"
+    ref_wh: []
+    op_id: "op_20260326__zellij_req_code_map__CursorComposer"
+
+  - path: "session/20260326__zellij_req_func_trace__ClaudeCode.md"
+    type: "session"
+    traceability: "weak"
+    ref_wh: []
+    op_id: "op_20260326__zellij_req_func_trace_claudecode"
+
+  - path: "session/20260326__zellij_shared_session_analysis__Codex.md"
+    type: "session"
+    traceability: "weak"
+    ref_wh: []
+    op_id: "op_20260326_001500__zellij_shared_session_codex_analysis"
+
+  - path: "session/20260326__zellij_shared_session_static_requirement_mapping__Codex.md"
+    type: "session"
+    traceability: "weak"
+    ref_wh: []
+    op_id: "op_20260326_141800__zellij_target_design_proposal_codex"
+
+batches:
+  - batch_id: "batch_20260330__zellij_terminal_sync_research_bundle"
+    count: 6
+    phase_max: "Phase 3"
+    phase_min: "Phase 3"

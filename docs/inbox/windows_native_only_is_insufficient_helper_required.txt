@@ -1,0 +1,45 @@
+可能です。ただし、あなたのストーリーをそのまま満たすには「Windows 純正だけ」では不足です。要件として正しく言い換えると、欲しいのは「同期するターミナル」ではなく、「Windows PC 上に常駐する永続セッションへ、PC と iPhone から attach/detach する仕組み」です。さらに、「スマホから作ったセッションに対応するローカル window が PC 側に自動で出る」まで要求するなら、SSH/PowerShell 本体とは別に、ログオン中ユーザーの session で動く helper が必要です。確信度は、全体 80%、純正 only 25%、3rd-party mux + helper 75% です。([Microsoft Learn][1])
+
+根拠です。Windows 10/11 では OpenSSH Server を機能として使え、SSH の既定 shell は PowerShell に変更できます。PowerShell over SSH も公式対応ですが、Microsoft 自身が SSH ベース remoting を “basic” と位置づけており、WinRM のような豊富なホスティングモデルや JEA は持っていません。つまり、接続路としては十分でも、対話端末の永続化までを純正で解決してくれるわけではありません。([Microsoft Learn][1])
+
+PowerShell 純正で近いものは disconnected PSSession ですが、ここにも限界があります。Connect-PSSession は同一ユーザーが開始した切断済み PSSession には再接続できますが、interactive な Enter-PSSession で始めた対話セッションには再接続できません。なので、「昨日の同じ対話端末を今日 iPhone や PC からそのまま拾う」という tmux 的ストーリーは、PowerShell 純正だけでは満たしません。([Microsoft Learn][2])
+
+一方で、Windows には ConPTY / pseudoconsole があり、これは外部 terminal host やリモートへの terminal redirection を成立させるための仕組みです。つまり、Windows ネイティブで tmux 相当を作る土台はあります。実例として psmux は ConPTY 直結の Windows ネイティブ multiplexer を名乗っており、Windows Terminal / PowerShell / cmd.exe で動作し、detach/reattach と tmux 互換コマンドを前面に出しています。WSL なしで persistent session layer を置く方向性自体は成立しています。([Microsoft Learn][3])
+
+Windows Terminal は UI 層としては使えます。`wt -w` で既存 window に tab を追加でき、起動時のレイアウト復元も持っています。ただし Microsoft の docs どおり、保存されるのは window 位置や tab/pane 構成であって pane 内容ではありません。したがって、Windows Terminal 自体を「永続セッションの本体」にしてはいけません。永続性は mux 側で担保し、Windows Terminal は attach 先の見た目として使うのが正しい設計です。([Microsoft Learn][4])
+
+一番大きい制約は、ローカル window の自動出現です。Windows では services と system processes は session 0 に隔離され、ユーザーアプリは別 session で動きます。Microsoft は session 0 ではユーザーと対話するプロセスをサポートしないこと、service が UI を表示しても session 0 のユーザーにしか見えないことを明記しています。なので、sshd だけで「iPhone から作った session に対応するローカル terminal window をデスクトップへ出す」のは難しく、これをやるなら別途 “ユーザー session で動く helper” が必要です。([Microsoft Learn][5])
+
+スマホ側の UX については、Termius は相性が良いです。desktop には Local Terminal があり、mobile 側は vault の自動同期で接続情報や鍵を持ち回れます。ただし iOS / iPadOS では background process がほぼ即時に止められるため、モバイル側で接続を保持し続ける設計は弱いです。Termius 自身も `tmux` / `screen` と startup snippet の利用を案内しています。したがって、iPhone は「保持する側」ではなく「再接続しやすい client」として扱い、状態は PC 上の mux に置くのが筋です。([Termius][6])
+
+推論です。あなたの要件は 5 層に分けると整理できます。到達経路、SSH サーバー、永続 session layer、ローカル UI、そして remote-created session をローカル window に変換する bridge です。この分解で見ると、「PC/iPhone どちらからも複数 session を作って attach/detach」は十分可能です。しかし「純正 only」で全部やるのは厳しく、「スマホ発 session が PC に自然に生える」まで求めるなら helper 追加が前提です。外出先からの到達経路は、SSH 直晒しより Tailscale のような encrypted point-to-point / peer-to-peer mesh の overlay を噛ませる方が設計しやすいです。([Tailscale][7])
+
+Intent Snapshot を置くと、B は「session は全部 Windows ローカル、iPhone は thin client」、M は「退勤後も同じ作業コンテキストを継続したい」、W は「WSL なし、PowerShell 優先、孤児 session を避ける、体験の同質性重視」、P は「Windows ネイティブで tmux 的 persistent terminal を持つ」、Means は「OpenSSH + PowerShell + Windows-native mux + local UI + optional helper」です。
+
+DP は 5 個です。DP1 は「純正のみで行くか、3rd-party mux を許容するか」です。純正のみだと interactive terminal continuity が落ちます。3rd-party mux を許容すると一気に要件適合が上がります。未回答なら “3rd-party mux 許容” を仮置きにするのが自然です。([Microsoft Learn][2])
+
+DP2 は「ローカル UI を何で受けるか」です。Windows Terminal をローカル UI にすると `wt` で tab/window 生成を自動化しやすいです。Termius desktop をローカル UI にすると iPhone との体験同質性は上がりますが、公開 docs 上は Windows Terminal ほど window 生成の制御手段が明確ではありません。未回答ならここは保留でよく、auto-popup 重視なら Windows Terminal、同質性重視なら Termius desktop 寄りです。([Microsoft Learn][4])
+
+DP3 は「スマホから作った session が PC 上で自動 window 化されることが must か、nice-to-have か」です。must なら helper/agent が必須です。nice-to-have なら local 側で session list から attach するだけにして、設計をかなり単純化できます。未回答なら nice-to-have 仮置きが無難です。([Microsoft Learn][8])
+
+DP4 は「同期」の意味です。handoff 前提なら単に同じ session へ再接続すればよいですが、同時 attach までやるなら shared TTY です。これはドキュメント同期のような競合解決ではなく、同じ terminal への同時入力なので、入力衝突ポリシーを別で決める必要があります。未回答なら handoff 前提が妥当です。psmux 側は `attach` / `ls` / `new-session` を前提にした運用に乗せやすいので、この要件には合います。([Psmux][9])
+
+DP5 は「到達経路」です。Tailscale のような private overlay で閉じるか、家庭/office 回線から SSH を直接公開するかです。未回答なら overlay VPN 仮置きでよいです。([Tailscale][7])
+
+仮アーキテクチャを 1 本にまとめると、Windows PC 側は OpenSSH Server、既定 shell は PowerShell、永続 session layer は psmux 系、ローカル UI は Windows Terminal か Termius desktop、そして remote-created session をローカル window に出したいなら user-session helper を追加、という形です。iPhone 側は Termius で PC に SSH し、startup snippet で `tmux attach -t <name> || tmux new-session -s <name>` のように attach/create を自動化するのが自然です。psmux は `tmux` alias を同梱し、quick start でも `attach`, `ls`, `new-session` を案内しています。([GitHub][10])
+
+Unknown として残すべき点もあります。第一に、psmux は有望ですが 3rd-party なので、長時間運用の安定性、日本語入力、あなたの実際の CLI ツール群との相性は PoC で見るべきです。第二に、helper 経由の remote-created session → local window 化が、ロック中・ログオン中・ログオフ中でどう振る舞うかは設計詳細に依存します。第三に、同一 session への simultaneous attach をどこまで許可するかは UX 方針の問題です。なお psmux の公開 config には `claude-code-fix-tty` / `claude-code-force-interactive` のような項目も見えるので、少なくとも “Claude Code 系の interactive CLI” を意識した方向ではありますが、ここは必ず実機で検証した方がよいです。([GitHub][11])
+
+次の最小ステップは 2 本です。まず helper なしで「OpenSSH + psmux + Termius」による複数 session / iPhone→PC handoff / 翌日 attach が成立するかを確認する。次に helper ありで「remote-created session を `wt` 経由でローカル window 化できるか」を確認する。この順なら、難所を分離して判断できます。
+
+[1]: https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse "https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse"
+[2]: https://learn.microsoft.com/ja-jp/powershell/module/microsoft.powershell.core/connect-pssession?view=powershell-7.5 "https://learn.microsoft.com/ja-jp/powershell/module/microsoft.powershell.core/connect-pssession?view=powershell-7.5"
+[3]: https://learn.microsoft.com/ja-jp/windows/console/creating-a-pseudoconsole-session "https://learn.microsoft.com/ja-jp/windows/console/creating-a-pseudoconsole-session"
+[4]: https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments "https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments"
+[5]: https://learn.microsoft.com/ja-jp/windows-hardware/drivers/wdf/session-zero-guidelines-for-umdf-drivers "https://learn.microsoft.com/ja-jp/windows-hardware/drivers/wdf/session-zero-guidelines-for-umdf-drivers"
+[6]: https://termius.com/documentation/local-terminal "https://termius.com/documentation/local-terminal"
+[7]: https://tailscale.com/docs/concepts/what-is-tailscale "https://tailscale.com/docs/concepts/what-is-tailscale"
+[8]: https://learn.microsoft.com/ja-jp/windows/win32/services/service-changes-for-windows-vista "https://learn.microsoft.com/ja-jp/windows/win32/services/service-changes-for-windows-vista"
+[9]: https://psmux.pages.dev/ "https://psmux.pages.dev/"
+[10]: https://github.com/psmux/psmux/blob/master/README.md "https://github.com/psmux/psmux/blob/master/README.md"
+[11]: https://github.com/psmux/psmux/blob/master/docs/configuration.md "https://github.com/psmux/psmux/blob/master/docs/configuration.md"

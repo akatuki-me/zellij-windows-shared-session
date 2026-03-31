@@ -1,0 +1,27 @@
+はい。この前提に置き換えると、設計はかなり筋がよくなります。
+
+根拠です。少なくとも主要な coding agent CLI では、会話セッションの再開機能が公式にあります。Claude Code は `--continue` で現ディレクトリの最新会話を継続でき、`--resume/-r` でセッション ID または名前を指定して再開でき、`--session-id` で特定 ID を使えます。Codex CLI は transcript をローカル保存し、`codex resume <SESSION_ID>` で再開でき、元の transcript・plan history・approvals を引き継ぎます。Gemini CLI も会話履歴と tool 実行を自動保存し、`gemini --resume <UUID>` で再開できます。Windows 側は OpenSSH Server を標準機能として PowerShell から導入でき、SSH 接続時の既定 shell を PowerShell に設定できます。つまり iPhone 側は PowerShell アプリそのものより、「SSH クライアントとして Windows の PowerShell に入れること」が本質です。 ([Claude][1])
+
+推論です。要件の中心が「terminal を同期する」から「同じ Windows 上の agent session を、別 terminal から再開する」に変わります。この場合の管理単位は window や process ではなく、「agent 種別 + workspace path + session ID」です。Codex は current working directory 基準で recent session を扱い、必要なら `--all` や `--cd` / `--add-dir` で再開先の環境を調整します。Gemini も session history が project root ベースで切り替わります。Claude Code も「現ディレクトリの最新継続」と「ID/名前指定の再開」を分けています。したがって、スマホと PC の双方から同じ文脈を拾うには、session ID だけではなく workspace をセットで管理する設計が必要です。 ([OpenAI Developers][2])
+
+結論です。あなたの本音が「agent の文脈が途切れず再開できればよい」であれば、この方向の方が前の tmux/psmux 系より自然です。Windows ネイティブ + OpenSSH + PowerShell + 各 agent の resume で、複数セッションを phone / PC のどちらからでも起動・再開する構成は十分成立します。少なくとも Claude Code / Codex CLI / Gemini CLI の一次情報を見る限り、ここは実現可能側です。 ([Claude][1])
+
+ただし、ここで失うものは明確です。これは tmux 的な「生きた terminal process の再接続」ではありません。再開できるのは主に agent の会話文脈です。Codex が引き継ぐと明記しているのも transcript・plan history・approvals であって、OS レベルの shell 状態そのものではありません。Claude Code でも checkpoints は会話とコード変更の復元を扱いますが、Bash コマンドで起きた変更や外部変更は追跡対象外です。したがって、元の要件にあった「ローカル window が自然に残る」「background job や REPL もそのまま」「孤児 process を window で可視化する」までは、この方式だけでは満たしません。 ([OpenAI Developers][2])
+
+比較軸もはっきりしています。同じ live session を phone と PC から同時に触りたいなら、resume-by-ID だけでは弱いです。Claude Code には公式の Remote Control があり、ローカル session をあなたのマシン上で動かしたまま、terminal / browser / phone で会話を同期しつつ両側から操作できますが、terminal を閉じると session は終わり、しかもこれは Claude 専用です。今回の「SSH で PowerShell に入り、各 agent を再開する」案は、そこまでの同時接続性ではなく、handoff 前提の設計です。Codex CLI と Gemini CLI の一次資料では、少なくとも私が確認した範囲では、同等の multi-surface 同時接続までは明示されていません。 ([Claude][3])
+
+要件を今の前提で言い直すなら、こうなります。B は「セッション本体は Windows 上の各 agent CLI が持ち、iPhone は SSH クライアントとして入る」。M は「退勤後や移動中も同じ agent 文脈を再開したい」。W は「WSL なし、Windows ネイティブ、PowerShell 優先、複数セッション、できれば agent 間で操作感を寄せたい」。P は「PC / iPhone のどちらからでも、同じ workspace の同じ agent session を開けること」。Means は「Windows OpenSSH Server + DefaultShell=PowerShell + per-agent の resume + session catalog（title / agent / workspace / session ID）」です。 ([Microsoft Learn][4])
+
+DP を出すと、重要なのは4点です。
+
+* DP1: 同期対象は agent 文脈だけで足りるか。Yes なら SSH + resume が第一候補です。No なら tmux 系か product-specific remote control が必要です。 ([OpenAI Developers][2])
+* DP2: 同一 session への同時接続は必要か。Yes なら generic な resume だけでは要件不足になりやすく、少なくとも Claude では Remote Control の方が近いです。 ([Claude][3])
+* DP3: 「スマホから作った session に対して、PC 側に window が自動で現れる」はまだ must か。Yes なら今回の前提だけでは不足です。No なら設計が一気に軽くなります。
+* DP4: session persistence が厳密にローカル保存でなければならないか。Codex と Gemini は一次情報でローカル保存が比較的明確ですが、今回確認した Claude の CLI 資料は「再開できること」は明確でも、保存先の詳細まではここでは断定しにくいので Unknown として残すのが安全です。 ([OpenAI Developers][2])
+
+私の暫定結論は、「はい、かなり良い再定義」です。元の “terminal 同期” を捨てて “agent session 再開” に寄せるなら、要件適合性と実装難易度のバランスがかなり改善します。逆に、live terminal の同一性や local window 可視性がまだ必須なら、この案だけでは足りません。確信度は 87% です。Unknown は「同一 live session への多面同時接続の扱い」と「Claude の session persistence の保存先詳細」です。
+
+[1]: https://code.claude.com/docs/ja/cli-reference "CLI リファレンス - Claude Code Docs"
+[2]: https://developers.openai.com/codex/cli/features "Features – Codex CLI | OpenAI Developers"
+[3]: https://code.claude.com/docs/en/remote-control "Continue local sessions from any device with Remote Control - Claude Code Docs"
+[4]: https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse "Get started with OpenSSH Server for Windows | Microsoft Learn"

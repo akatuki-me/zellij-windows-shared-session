@@ -1,0 +1,25 @@
+結論から言うと、コア要件は可能です。ただし、同期対象を「Windows Terminal のウィンドウ」ではなく「Windows PC 上に常駐する terminal session」に置き換える必要があります。Windows には OpenSSH Server があり、接続時の既定 shell を PowerShell に設定できます。一方で Windows Terminal 自体が復元できるのはウィンドウ位置やタブ/ペイン構成までで、ペインの中身は保持しません。PowerShell の切断可能な PSSession もありますが、`Enter-PSSession` の対話セッションは切断対象外で、SSH ベース remoting も Microsoft は「basic PowerShell session remoting」と位置付けています。なので、素の Windows Terminal や素の PowerShell remoting だけでは、あなたのいう「翌日まで残る普通のターミナル」は作れません。 ([マイクロソフト ラーニング][1])
+
+あなたの条件に最も近い仮置きは、Windows PC 側を `OpenSSH Server + psmux + Windows Terminal`、iPhone 側を Termius、接続面を Tailscale にする構成です。psmux は WSL / Cygwin / MSYS2 不要の Windows ネイティブ multiplexer で、attach/detach と session persistence を持ち、Windows Terminal / PowerShell / cmd.exe で動きます。既定 shell も `pwsh` だけでなく `powershell` に切り替えられます。Termius は iPhone の SSH クライアントとして使え、Tailscale はデバイス間の private connectivity を提供しますが、SSH のようなサービス自体は別途動かす必要があると公式に明記しています。つまり「session の実体は常に PC」「PC/スマホのどちらも同じ named session に attach する」というモデルです。 ([GitHub][2])
+
+この構成は、あなたの「ClaudeCode みたいに複数 session を残して往復する」という感覚にはかなり近いです。psmux には named session の作成・一覧・再 attach があり、プロジェクト側でも Claude Code agent teams への first-class support を掲げています。さらに Windows 11 22H2 以降を server 側にすると、SSH 越しの mouse support は「any SSH client on any OS」で full support とされています。ただし、モバイルの同質性は 100% ではありません。最近の issue では、Termius 系のモバイル SSH クライアントでスクロールや複雑なキー操作がまだつらい、という報告が出ています。要するに「かなり近いが、iPhone がデスクトップ完全互換にはならない」です。Windows 10 より Windows 11 を前提にした方が体験は明らかに良いです。 ([Psmux][3])
+
+難所は 1 点だけで、「スマホから作った session が、PC 側のローカル desktop に自動で visible な terminal window として出るか」です。ここは stock 構成では難しいです。Microsoft は service がユーザーと直接 interact できないこと、service の UI は session 0 にしか見えないことを明記しており、UI を出したいなら interactive user session 側の別アプリを `CreateProcessAsUser` などで起動して IPC 連携する方式を案内しています。つまり sshd/service だけでは、ローカルに見える窓は勝手には生えません。これを満たすには、PC 側にログオン中ユーザーの session で動く小さな helper を常駐させ、session 追加を検知したら `wt` で対応 window/tab を起動させる必要があります。Windows Terminal 側は profile の `commandline` 指定や `wt -w <name>` による特定 window への tab/window 作成ができます。 ([マイクロソフト ラーニング][4])
+
+別案は 2 つあります。Zellij は 2026-03-23 公開の 0.44 で native Windows support が入り、HTTPS 経由の terminal-to-terminal attach、browser/web client、session manager、session serialization / resurrection、複数ユーザーの同時 attach を持っています。remote/web と復元力を重視するなら強いです。ただし Windows 対応がかなり新しいので、現時点の Windows ネイティブ運用としてはまだ様子見成分があります。 ([Zellij][5])
+
+Undying Terminal はさらに直球で、Windows-native persistent terminal、persistent sessions、SSH bootstrap、recovery protocol、built-in UI を打ち出しています。思想はあなたの要件に非常に近いです。ただし公開プロジェクトとしてはかなり新しく、最初の public release は 2026-02-06 です。現時点では「要件適合性は高いが、成熟度リスクが最も高い」枠です。 ([Undying Terminal][6])
+
+意思決定ポイントを絞ると 3 つです。Termius 前提で PowerShell/Windows ネイティブ感を最優先するなら psmux。ブラウザや HTTPS attach も許容して session resurrection や simultaneous attach を重視するなら Zellij。スマホで作った session を PC に自動で可視化したいなら helper 追加が必要で、未回答なら helper なしの PoC を仮置きにするのが妥当です。再起動後の resurrect まで強く欲しいなら、現状は Zellij が有利です。 ([Zellij][7])
+
+結論を一文でまとめると、「可能。ただし session の本体は PC 上の multiplexer に置く。おすすめの第一候補は `OpenSSH Server + Tailscale + psmux + Windows Terminal + Termius`。ただし “スマホから作ったら PC に自動で窓が出る” だけは別 helper 前提」です。確信度は、核心要件 85%、自動窓出しまで含めて 65%、stock 構成だけで完全達成は 35% です。 ([GitHub][2])
+
+次段で詰めるなら、あなたのストーリーをそのまま満たす PoC 構成を「最小構成」と「自動ローカル窓あり構成」の 2 パターンに分けて設計するのが最短です。
+
+[1]: https://learn.microsoft.com/en-us/windows-server/administration/OpenSSH/openssh-server-configuration "https://learn.microsoft.com/en-us/windows-server/administration/OpenSSH/openssh-server-configuration"
+[2]: https://github.com/psmux/psmux "https://github.com/psmux/psmux"
+[3]: https://psmux.pages.dev/ "https://psmux.pages.dev/"
+[4]: https://learn.microsoft.com/en-us/windows/win32/services/interactive-services "https://learn.microsoft.com/en-us/windows/win32/services/interactive-services"
+[5]: https://zellij.dev/news/remote-sessions-windows-cli/ "https://zellij.dev/news/remote-sessions-windows-cli/"
+[6]: https://undyingterminal.com/docs/introduction "https://undyingterminal.com/docs/introduction"
+[7]: https://zellij.dev/documentation/web-client.html "https://zellij.dev/documentation/web-client.html"
